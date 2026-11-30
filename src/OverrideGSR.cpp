@@ -394,7 +394,7 @@ void OverrideGSR::InsertOnMinute() {
 
 bool OverrideGSR::InsertNeedAwake(bool GoingAsleep) {
     if (showingButtons) return true;
-    if (showingBleRemote || bleMirrorMode || showingWeather) {
+    if (showingBleRemote || bleMirrorMode || showingWeather || isBleConnected()) {
         KeepDisplayAwake();
         return true;
     }
@@ -942,8 +942,8 @@ void OverrideGSR::tickBleTimeout() {
     }
 
     if (bleConnected) {
-        // When connected, disconnect only after 120 seconds of complete idle
-        if (millis() - bleStartTime >= 120000) {
+        // When connected, maintain link; only failsafe disconnect after 30 minutes of complete inactivity
+        if (millis() - bleStartTime >= 1800000) {
             stopBleHid();
             UpdateScreen();
         }
