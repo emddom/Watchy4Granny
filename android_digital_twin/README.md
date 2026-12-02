@@ -28,7 +28,7 @@ The **Watchy4Granny Twin** Android app is a companion tool and real-time simulat
 
 | Characteristic | UUID | Properties | Purpose & Payload Format |
 | :--- | :--- | :--- | :--- |
-| **`TIME`** | `19b10001-...` | Read, Write | **Read**: `YYYY-MM-DD HH:MM:SS,utcEpoch`<br>**Write (Time Sync)**: `epochSec[,Timezone]`<br>**Write (Mode)**: `MODE:WATCH`, `MODE:BLE`, `MODE:OFF`<br>**Write (Buttons)**: `BTN:1` .. `BTN:4`<br>**Write (Screen Transfer)**: `SCR:offset,len` or `SCR:END` |
+| **`TIME`** | `19b10001-...` | Read, Write | **Read**: `YYYY-MM-DD HH:MM:SS,utcEpoch`<br>**Write (Time Sync)**: `epochSec[,Timezone]`<br>**Write (Mode)**: `MODE:WATCH`, `MODE:BLE`, `MODE:OFF`<br>**Write (Volume)**: `VOL:0` .. `VOL:100` (phone media volume %)<br>**Write (Buttons)**: `BTN:1` .. `BTN:4`<br>**Write (Screen Transfer)**: `SCR:offset,len` or `SCR:END` |
 | **`LOCATION`** | `19b10002-...` | Read, Write | **Read / Write**: `lat,lon` (e.g., `44.4323,26.1063`), persisted to Watchy NVS. |
 | **`WEATHER`** | `19b10003-...` | Read, Write | **Read / Write**: `tempC,feelsC,wmoCode,humidity,windMs,pressure,elevation`<br>Example: `3,-2,1,78,4.2,1018,113` |
 | **`STATUS`** | `19b10004-...` | Read, Notify | **Read**: Returns comma-separated telemetry:<br>`pct,voltage,steps,charging,screenFrameSeq,mode,bleWeatherReqSeq` |

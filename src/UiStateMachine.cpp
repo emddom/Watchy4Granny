@@ -63,9 +63,9 @@ void UiStateMachine::update() {
 
     // 2. Global 20-second inactivity timeout for all secondary screens (except suspend)
     if (currentState != &watchfaceState && currentState != &suspendState) {
-        if (currentState == &weatherState && watchy && watchy->isBleWeatherPending() && watchy->isBleConnected()) {
-            // Weather fetch is ongoing and phone is connected: stay alive while waiting (failsafe 60s)
-            if (lastActivityTime > 0 && (millis() - lastActivityTime >= 60000)) {
+        if (currentState == &weatherState && watchy && watchy->isBleWeatherPending()) {
+            // Weather fetch is ongoing (advertising or connected): stay alive while waiting (failsafe 45s)
+            if (lastActivityTime > 0 && (millis() - lastActivityTime >= 45000)) {
                 lastActivityTime = millis();
                 setState(&watchfaceState);
             }
@@ -319,6 +319,7 @@ void WeatherState::enter(StateMachine* sm) {
 void WeatherState::execute(StateMachine* sm) {
     UiStateMachine* usm = (UiStateMachine*)sm;
     usm->watchy->KeepDisplayAwake();
+    usm->watchy->syncWeatherDisplay();
 }
 
 void WeatherState::exit(StateMachine* sm) {
@@ -346,9 +347,13 @@ void WeatherState::handleButton(StateMachine* sm, uint8_t button) {
         usm->setState(&watchfaceState);
         return;
     } else if (button == 3) { // Up -> manual refresh via BLE Twin
+        while (usm->watchy->getButtonPins() != 0) { delay(10); }
+        usm->watchy->SetTurbo();
+        Button = 0;
         if (usm->watchy) usm->watchy->clearWeatherCompleteTime();
         usm->watchy->requestBleWeather();
-        usm->watchy->UpdateScreen(true);
+        // Fast partial refresh to show '*' immediately when weather data is already drawn
+        usm->watchy->UpdateScreen(!usm->watchy->IsWeatherReady());
     }
 }
 
@@ -369,6 +374,7 @@ void BleRemoteState::enter(StateMachine* sm) {
 void BleRemoteState::execute(StateMachine* sm) {
     UiStateMachine* usm = (UiStateMachine*)sm;
     usm->watchy->KeepDisplayAwake();
+    usm->watchy->syncBleRemoteVolume();
 }
 
 void BleRemoteState::exit(StateMachine* sm) {

@@ -50,12 +50,17 @@ static bool bleConnected = false;
 static bool screenReadMode = false;
 static bool bleWeatherPending = false;
 static unsigned long bleWeatherReqTime = 0;
+static unsigned long lastBleWeatherNotifyTime = 0;
 static unsigned long weatherCompleteTime = 0;
 static unsigned long bleKeepAliveUntil = 0;
 static uint32_t screenFrameSeq = 1;
-static uint32_t bleWeatherReqSeq = 0;
+RTC_DATA_ATTR uint32_t bleWeatherReqSeq = 0;
+static volatile uint32_t weatherDataVersion = 0;
+static uint32_t lastDrawnWeatherVersion = 0;
 static unsigned long bleStartTime = 0;
 static String bleLastAction = "Ready";
+static volatile int8_t bleVolumePct = -1;
+static int8_t lastDrawnBleVolumePct = -2;
 static NimBLEServer* bleServer = nullptr;
 static NimBLEHIDDevice* bleHid = nullptr;
 static NimBLECharacteristic* bleInputMedia = nullptr;
@@ -139,7 +144,6 @@ static void setCharString(NimBLECharacteristic* pChar, const String& s) {
 
 class WatchyTwinCharCallbacks : public NimBLECharacteristicCallbacks {
     void onRead(NimBLECharacteristic* pChar) {
-        if (uiSM.watchy) uiSM.watchy->refreshBleActivity();
         std::string uuid = pChar->getUUID().toString();
         if (uuid == TWIN_CHAR_TIME_UUID) {
             if (!screenReadMode) {
@@ -156,7 +160,6 @@ class WatchyTwinCharCallbacks : public NimBLECharacteristicCallbacks {
 
     void onWrite(NimBLECharacteristic* pChar) {
         if (!uiSM.watchy) return;
-        uiSM.watchy->refreshBleActivity();
         std::string uuid = pChar->getUUID().toString();
         std::string raw = std::string(pChar->getValue());
         String val = String(raw.c_str());
@@ -182,6 +185,7 @@ class WatchyTwinCharCallbacks : public NimBLECharacteristicCallbacks {
                 }
                 return;
             }
+            uiSM.watchy->refreshBleActivity();
             screenReadMode = false;
             if (val == "MODE:WATCH") {
                 pendingBleMode = 1;
@@ -191,6 +195,15 @@ class WatchyTwinCharCallbacks : public NimBLECharacteristicCallbacks {
                 return;
             } else if (val == "MODE:OFF") {
                 pendingBleMode = 3;
+                return;
+            } else if (val.startsWith("VOL:")) {
+                int v = -1;
+                if (sscanf(val.c_str() + 4, "%d", &v) == 1 && v >= 0 && v <= 100) {
+                    bleVolumePct = (int8_t)v;
+                    if (showingBleRemote) {
+                        uiSM.watchy->UpdateScreen();
+                    }
+                }
                 return;
             } else if (val.startsWith("BTN:")) {
                 int btn = atoi(val.c_str() + 4);
@@ -225,8 +238,11 @@ class WatchyTwinCharCallbacks : public NimBLECharacteristicCallbacks {
             }
             setCharString(pChar, formatTwinTime());
             bleLastAction = "Time Synced";
-            uiSM.watchy->UpdateScreen();
+            if (!(showingWeather && bleWeatherPending)) {
+                uiSM.watchy->UpdateScreen();
+            }
         } else if (uuid == TWIN_CHAR_LOC_UUID) {
+            uiSM.watchy->refreshBleActivity();
             int commaIdx = val.indexOf(',');
             if (commaIdx > 0) {
                 double lat = val.substring(0, commaIdx).toDouble();
@@ -236,22 +252,38 @@ class WatchyTwinCharCallbacks : public NimBLECharacteristicCallbacks {
                 bleLastAction = "Loc Updated";
             }
         } else if (uuid == TWIN_CHAR_WEAT_UUID) {
+            uiSM.watchy->refreshBleActivity();
             float tempC = 0, feelsC = 0, windMs = 0;
             unsigned int cond = 0, hum = 0, pres = 1013;
             float elev = 0;
             if (sscanf(val.c_str(), "%f,%f,%u,%u,%f,%u,%f", &tempC, &feelsC, &cond, &hum, &windMs, &pres, &elev) >= 5) {
                 bleWeatherPending = false;
                 bleWeatherReqTime = 0;
+                lastBleWeatherNotifyTime = 0;
                 weatherReceivedTime = (WatchTime.UTC_RAW > 0) ? WatchTime.UTC_RAW : time(nullptr);
                 uiSM.watchy->CancelWeather();
                 uiSM.watchy->SetWeatherFromBLE(tempC, feelsC, (uint16_t)cond, (uint8_t)hum, windMs * 3.6f, (uint16_t)pres, elev);
                 setCharString(pChar, formatTwinWeather());
                 if (bleTwinStatusChar) {
                     setCharString(bleTwinStatusChar, formatTwinStatus());
+                    if (bleConnected) {
+                        bleTwinStatusChar->notify();
+                    }
                 }
                 bleLastAction = "Weather Sync";
+                weatherDataVersion++;
                 uiSM.watchy->clearWeatherCompleteTime();
                 uiSM.watchy->UpdateScreen(true);
+            }
+        }
+    }
+
+    void onSubscribe(NimBLECharacteristic* pChar, ble_gap_conn_desc* desc, uint16_t subValue) {
+        if (subValue != 0 && pChar->getUUID().toString() == TWIN_CHAR_STATUS_UUID) {
+            setCharString(pChar, formatTwinStatus());
+            if (bleWeatherPending) {
+                lastBleWeatherNotifyTime = millis();
+                pChar->notify();
             }
         }
     }
@@ -283,10 +315,19 @@ class WatchyBleServerCallbacks : public NimBLEServerCallbacks {
         bleConnected = true;
         bleLastAction = "Connected";
         if (uiSM.watchy) uiSM.watchy->refreshBleActivity();
+        if (bleWeatherPending) {
+            bleWeatherReqTime = millis();
+            lastBleWeatherNotifyTime = millis();
+            if (bleTwinStatusChar) {
+                setCharString(bleTwinStatusChar, formatTwinStatus());
+            }
+        }
         if ((showingBleRemote || bleMirrorMode || showingWeather) && pServer->getConnectedCount() < 3) {
             NimBLEDevice::startAdvertising();
         }
-        if (uiSM.watchy) uiSM.watchy->UpdateScreen();
+        if (uiSM.watchy && !(showingWeather && uiSM.watchy->IsWeatherReady())) {
+            uiSM.watchy->UpdateScreen();
+        }
     }
     void onDisconnect(NimBLEServer* pServer) {
         bleConnected = (pServer->getConnectedCount() > 0);
@@ -295,6 +336,7 @@ class WatchyBleServerCallbacks : public NimBLEServerCallbacks {
             if (bleMirrorMode) bleMirrorMode = false;
             bleKeepAliveUntil = 0;
             screenReadMode = false;
+            bleVolumePct = -1;
             if (uiSM.watchy) uiSM.watchy->refreshBleActivity();
         }
         if (showingBleRemote || showingWeather) {
@@ -378,13 +420,12 @@ void OverrideGSR::InsertOnMinute() {
       UpdateScreen();
   }
 
-  // Clear the messages when the minute changes so the normal clock returns
-  if (helpRequested || wifiFailed || showingMedInfo || showingButtons || (showingWeather && !bleWeatherPending)) {
+  // Clear transient alerts when the minute changes (WeatherState uses UiStateMachine's own timeout)
+  if (helpRequested || wifiFailed || showingMedInfo || showingButtons) {
      helpRequested = false;
      wifiFailed = false;
      showingMedInfo = false;
      showingButtons = false;
-     showingWeather = false;
      if (uiSM.getCurrentState() != &watchfaceState && !isSuspended) {
          uiSM.setState(&watchfaceState);
      }
@@ -557,6 +598,7 @@ void OverrideGSR::drawWatchFace() {
         display.setCursor(5, 160);
         display.print(line4);
     } else if (showingWeather) {
+        lastDrawnWeatherVersion = weatherDataVersion;
         display.fillScreen(BackColor());
         display.setTextColor(ForeColor());
 
@@ -611,9 +653,9 @@ void OverrideGSR::drawWatchFace() {
             }
             display.print(feelsStr);
 
-            // Icon / condition name and code (e.g. "Overcast (3)")
+            // Icon / condition name (e.g. "Overcast")
             display.setCursor(5, 52);
-            display.print(String(getWeatherIconName(cond)) + " (" + String(cond) + ")");
+            display.print(String(getWeatherIconName(cond)));
 
             double lat = getWeatherLatitude(true);
             if (lat == NOLOC || lat == 0.0) lat = getWeatherLatitude(false);
@@ -676,11 +718,16 @@ void OverrideGSR::drawWatchFace() {
         display.setCursor(5, 78);
         display.print(String("BLE: ") + (bleConnected ? "CONNECTED" : "PAIR / WAIT"));
 
-        char timeBuf[24];
-        snprintf(timeBuf, sizeof(timeBuf), "Time: %02d:%02d:%02d",
-                 WatchTime.Local.Hour, WatchTime.Local.Minute, WatchTime.Local.Second);
+        int8_t volPct = bleVolumePct;
+        lastDrawnBleVolumePct = volPct;
+        char volBuf[24];
+        if (volPct >= 0) {
+            snprintf(volBuf, sizeof(volBuf), "Vol: %d%%", (int)volPct);
+        } else {
+            snprintf(volBuf, sizeof(volBuf), "Vol: --%%");
+        }
         display.setCursor(5, 104);
-        display.print(timeBuf);
+        display.print(volBuf);
 
         display.setCursor(5, 130);
         display.print("Act: " + bleLastAction);
@@ -842,6 +889,7 @@ void OverrideGSR::startBleHid() {
         NimBLEDevice::setSecurityAuth(true, false, true);
 
         bleServer = NimBLEDevice::createServer();
+        bleServer->advertiseOnDisconnect(false);
         bleServer->setCallbacks(new WatchyBleServerCallbacks());
 
         bleHid = new NimBLEHIDDevice(bleServer);
@@ -896,7 +944,12 @@ void OverrideGSR::startBleHid() {
 
         bleInitialized = true;
     } else {
-        NimBLEDevice::startAdvertising();
+        if (bleServer && bleServer->getConnectedCount() == 0) {
+            bleConnected = false;
+        }
+        if (!bleConnected) {
+            NimBLEDevice::startAdvertising();
+        }
     }
 }
 
@@ -904,10 +957,13 @@ void OverrideGSR::stopBleHid() {
     bleMirrorMode = false;
     bleWeatherPending = false;
     bleWeatherReqTime = 0;
+    lastBleWeatherNotifyTime = 0;
     screenReadMode = false;
     bleStartTime = 0;
     bleKeepAliveUntil = 0;
     weatherCompleteTime = 0;
+    bleVolumePct = -1;
+    lastDrawnBleVolumePct = -2;
     if (bleInitialized) {
         NimBLEDevice::stopAdvertising();
         if (bleServer && bleServer->getConnectedCount() > 0) {
@@ -935,15 +991,25 @@ void OverrideGSR::refreshBleActivity() {
 void OverrideGSR::tickBleTimeout() {
     if (bleStartTime == 0) return;
 
-    if (bleWeatherPending && bleWeatherReqTime > 0 && millis() - bleWeatherReqTime >= 20000) {
+    if (bleWeatherPending && bleWeatherReqTime > 0 && millis() - bleWeatherReqTime >= 40000) {
         bleWeatherPending = false;
         bleWeatherReqTime = 0;
+        lastBleWeatherNotifyTime = 0;
+        if (bleTwinStatusChar) {
+            setCharString(bleTwinStatusChar, formatTwinStatus());
+        }
         UpdateScreen(true);
     }
 
+    if (bleConnected && bleWeatherPending && bleTwinStatusChar && (millis() - lastBleWeatherNotifyTime >= 4000)) {
+        lastBleWeatherNotifyTime = millis();
+        setCharString(bleTwinStatusChar, formatTwinStatus());
+        bleTwinStatusChar->notify();
+    }
+
     if (bleConnected) {
-        // When connected, maintain link; only failsafe disconnect after 30 minutes of complete inactivity
-        if (millis() - bleStartTime >= 1800000) {
+        // When connected, disconnect after 2 minutes of genuine user inactivity so Watchy returns to deep sleep
+        if (!screenReadMode && (millis() - bleStartTime >= 120000)) {
             stopBleHid();
             UpdateScreen();
         }
@@ -960,11 +1026,26 @@ void OverrideGSR::requestBleWeather() {
     refreshBleActivity();
     bleWeatherPending = true;
     bleWeatherReqTime = millis();
+    lastBleWeatherNotifyTime = millis();
     bleWeatherReqSeq++;
     startBleHid();
     if (bleTwinStatusChar) {
         setCharString(bleTwinStatusChar, formatTwinStatus());
-        bleTwinStatusChar->notify();
+        if (bleConnected) {
+            bleTwinStatusChar->notify();
+        }
+    }
+}
+
+void OverrideGSR::syncBleRemoteVolume() {
+    if (showingBleRemote && bleVolumePct != lastDrawnBleVolumePct) {
+        UpdateScreen();
+    }
+}
+
+void OverrideGSR::syncWeatherDisplay() {
+    if (showingWeather && weatherDataVersion != lastDrawnWeatherVersion) {
+        UpdateScreen(true);
     }
 }
 
@@ -1132,6 +1213,7 @@ void OverrideGSR::InsertAddWeb() {
             weatherReceivedTime = (WatchTime.UTC_RAW > 0) ? WatchTime.UTC_RAW : time(nullptr);
             CancelWeather();
             SetWeatherFromBLE(tempC, feelsC, (uint16_t)cond, (uint8_t)hum, windMs * 3.6f, (uint16_t)pres, elev);
+            weatherDataVersion++;
             notifyWeatherComplete();
             UpdateScreen(true);
             server.send(200, "application/json", "{\"ok\":true}");

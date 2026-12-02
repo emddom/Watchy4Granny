@@ -554,6 +554,7 @@
         });
         bleDevice.addEventListener('gattserverdisconnected', () => {
           log('Disconnected from Watchy.');
+          lastWeatherReqSeq = "0";
           setConnectedUi(false);
         });
         log('Connecting to GATT server...');
@@ -564,8 +565,24 @@
         charWeat   = await service.getCharacteristic(TWIN_CHAR_WEAT_UUID);
         charStatus = await service.getCharacteristic(TWIN_CHAR_STATUS_UUID);
 
+        try {
+          await charStatus.startNotifications();
+          charStatus.addEventListener('characteristicvaluechanged', (ev) => {
+            const sStr = dec.decode(ev.target.value);
+            const [, , , , , , reqSeq] = sStr.split(',');
+            if (reqSeq === '0') {
+              lastWeatherReqSeq = '0';
+            } else if (reqSeq && reqSeq !== lastWeatherReqSeq) {
+              lastWeatherReqSeq = reqSeq;
+              log(`Watchy requested fresh weather (seq: ${reqSeq}) via notify! Auto-fetching...`);
+              setTimeout(fetchAndPushWeather, 50);
+            }
+          });
+        } catch (_) {}
+
         setConnectedUi(true);
         lastFrameSeq = null;
+        lastWeatherReqSeq = "0";
         log('Connected! Checking mode & reading 200x200 screen...');
         await withBleLock(async () => {
           await readTelemetryUnlocked();
@@ -657,12 +674,16 @@
           const [pct, volt, steps, chg, frameSeq, mode, reqSeq] = sStr.split(',');
           document.getElementById('valBatt').textContent = `${pct}% (${volt}V)${chg === '1' ? ' ⚡' : ''}`;
           document.getElementById('valSteps').textContent = steps;
-          if (reqSeq !== undefined && reqSeq !== '0' && reqSeq !== lastWeatherReqSeq) {
+          let weatherRequested = false;
+          if (reqSeq === '0') {
+            lastWeatherReqSeq = '0';
+          } else if (reqSeq !== undefined && reqSeq !== lastWeatherReqSeq) {
             lastWeatherReqSeq = reqSeq;
+            weatherRequested = true;
             log(`Watchy requested fresh weather (seq: ${reqSeq})! Auto-fetching...`);
-            setTimeout(fetchAndPushWeather, 100);
+            setTimeout(fetchAndPushWeather, 50);
           }
-          if (frameSeq !== undefined && frameSeq !== lastFrameSeq) {
+          if (!weatherRequested && frameSeq !== undefined && frameSeq !== lastFrameSeq) {
             lastFrameSeq = frameSeq;
             await readScreenUnlocked();
             const tStr = dec.decode(await charTime.readValue());

@@ -60,6 +60,8 @@ class OverrideGSR : public WatchyGSR {
     void stopBleHid();
     void requestBleWeather();
     void syncMinuteRollover();
+    void syncBleRemoteVolume();
+    void syncWeatherDisplay();
     void sendBleMediaKey(uint8_t mask, const char* label);
     bool isBleRunning();
     bool isBleConnected() const;

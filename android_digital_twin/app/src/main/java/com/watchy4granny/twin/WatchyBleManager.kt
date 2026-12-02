@@ -3,12 +3,20 @@ package com.watchy4granny.twin
 import android.annotation.SuppressLint
 import android.bluetooth.*
 import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.location.LocationManager
+import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelUuid
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -114,6 +122,7 @@ class WatchyBleManager(private val context: Context) {
         val CHAR_LOC_UUID: UUID = UUID.fromString("19b10002-e8f2-537e-4f6c-d104768a1214")
         val CHAR_WEAT_UUID: UUID = UUID.fromString("19b10003-e8f2-537e-4f6c-d104768a1214")
         val CHAR_STATUS_UUID: UUID = UUID.fromString("19b10004-e8f2-537e-4f6c-d104768a1214")
+        private val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -131,22 +140,139 @@ class WatchyBleManager(private val context: Context) {
 
     private var pendingReadCont: Continuation<ByteArray?>? = null
     private var pendingWriteCont: Continuation<Boolean>? = null
+    private var pendingDescWriteCont: Continuation<Boolean>? = null
     private var pollJob: Job? = null
+    private var connectTimeoutJob: Job? = null
     private var scanning = false
     private var serviceRefreshRetries = 0
     private var watchMode = "0"
     private var lastWeatherReqSeq = "0"
+    private var lastSentVolumePct = -1
+    private var volumeReceiverRegistered = false
     private var autoReconnectEnabled = true
+    @Volatile
+    private var isForeground = true
+    @Volatile
+    private var screenNeedsRefresh = false
+
+    private val volumeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            if (intent?.action != "android.media.VOLUME_CHANGED_ACTION") return
+            val streamType = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1)
+            if (streamType != -1 && streamType != AudioManager.STREAM_MUSIC) return
+            if (!_state.value.connected || _state.value.isWifiMode) return
+            val pct = getPhoneMediaVolumePct()
+            if (pct >= 0 && pct != lastSentVolumePct) {
+                scope.launch {
+                    bleMutex.withLock {
+                        if (_state.value.connected && !_state.value.isWifiMode) {
+                            syncPhoneVolumeUnlocked()
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     init {
+        registerVolumeObserver()
         startAutoReconnectLoop()
     }
 
+    private fun registerVolumeObserver() {
+        try {
+            val filter = IntentFilter("android.media.VOLUME_CHANGED_ACTION")
+            ContextCompat.registerReceiver(
+                context,
+                volumeReceiver,
+                filter,
+                ContextCompat.RECEIVER_EXPORTED
+            )
+            volumeReceiverRegistered = true
+        } catch (_: Exception) {}
+    }
+
+    fun setForeground(foreground: Boolean) {
+        isForeground = foreground
+        if (!foreground) {
+            stopActiveScan()
+        } else if (_state.value.connected && !_state.value.isWifiMode && screenNeedsRefresh) {
+            scope.launch {
+                bleMutex.withLock {
+                    if (_state.value.connected && !_state.value.isWifiMode && screenNeedsRefresh) {
+                        screenNeedsRefresh = false
+                        readScreenUnlocked()
+                    }
+                }
+            }
+        } else if (!_state.value.connected && !_state.value.connecting && autoReconnectEnabled) {
+            val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val activeConnected = try {
+                btManager?.getConnectedDevices(BluetoothProfile.GATT)
+                    ?.firstOrNull { it.name == "Watchy4Granny" }
+            } catch (_: Exception) {
+                null
+            }
+            if (activeConnected != null) {
+                connect()
+            }
+        }
+    }
+
+    private fun stopActiveScan() {
+        if (!scanning) return
+        scanning = false
+        try {
+            val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            btManager?.adapter?.bluetoothLeScanner?.stopScan(scanCallback)
+        } catch (_: Exception) {}
+    }
+
+    fun cleanup() {
+        stopActiveScan()
+        if (volumeReceiverRegistered) {
+            try {
+                context.unregisterReceiver(volumeReceiver)
+            } catch (_: Exception) {}
+            volumeReceiverRegistered = false
+        }
+        connectTimeoutJob?.cancel()
+        pollJob?.cancel()
+        scope.cancel()
+        try {
+            bluetoothGatt?.close()
+        } catch (_: Exception) {}
+    }
+
+    private fun getPhoneMediaVolumePct(): Int {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return -1
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && am.isStreamMute(AudioManager.STREAM_MUSIC)) {
+                return 0
+            }
+            val current = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            if (max <= 0) return -1
+            ((current * 100f) / max).roundToInt().coerceIn(0, 100)
+        } catch (_: Exception) {
+            -1
+        }
+    }
+
     private fun startAutoReconnectLoop() {
+        val scanFilters = listOf(
+            ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build(),
+            ScanFilter.Builder().setDeviceName("Watchy4Granny").build()
+        )
         scope.launch {
+            var fgScanTick = 0
             while (isActive) {
-                delay(5000L)
+                delay(if (isForeground) 2_500L else 15_000L)
                 if (!_state.value.connected && !_state.value.connecting && !scanning && autoReconnectEnabled) {
+                    // When in background, let WatchyCompanionService handle event-driven sync without hijacking it
+                    if (!isForeground && WatchyCompanionService.isRunning) {
+                        continue
+                    }
                     val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
                     val adapter = btManager?.adapter
                     if (adapter != null && adapter.isEnabled) {
@@ -159,24 +285,24 @@ class WatchyBleManager(private val context: Context) {
                         if (activeConnected != null) {
                             log("Watchy4Granny detected via BLE — auto-connecting...")
                             connect()
-                        } else {
-                            // Brief background scan in case Watchy just turned on BLE (e.g. SW3 Weather)
-                            val scanner = try { adapter.bluetoothLeScanner } catch (_: Exception) { null }
-                            if (scanner != null) {
-                                scanning = true
-                                val settings = ScanSettings.Builder()
-                                    .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
-                                    .build()
-                                try {
-                                    scanner.startScan(null, settings, scanCallback)
-                                    mainHandler.postDelayed({
-                                        if (scanning) {
-                                            scanning = false
-                                            try { scanner.stopScan(scanCallback) } catch (_: Exception) {}
-                                        }
-                                    }, 2200L)
-                                } catch (_: Exception) {
-                                    scanning = false
+                        } else if (isForeground) {
+                            fgScanTick++
+                            // Hardware-filtered balanced scan for 3s every ~10s while app is in foreground
+                            if (fgScanTick % 4 == 1) {
+                                val scanner = try { adapter.bluetoothLeScanner } catch (_: Exception) { null }
+                                if (scanner != null) {
+                                    scanning = true
+                                    val settings = ScanSettings.Builder()
+                                        .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
+                                        .build()
+                                    try {
+                                        scanner.startScan(scanFilters, settings, scanCallback)
+                                        mainHandler.postDelayed({
+                                            stopActiveScan()
+                                        }, 3000L)
+                                    } catch (_: Exception) {
+                                        scanning = false
+                                    }
                                 }
                             }
                         }
@@ -211,6 +337,7 @@ class WatchyBleManager(private val context: Context) {
     }
 
     fun connect() {
+        WatchyCompanionService.stop(context)
         val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         val adapter = btManager?.adapter
         if (adapter == null || !adapter.isEnabled) {
@@ -292,15 +419,32 @@ class WatchyBleManager(private val context: Context) {
     }
 
     private fun connectToDevice(device: BluetoothDevice) {
+        connectTimeoutJob?.cancel()
         try {
             bluetoothGatt?.close()
         } catch (_: Exception) {}
         bluetoothGatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        connectTimeoutJob = scope.launch {
+            delay(12_000L)
+            if (_state.value.connecting && !_state.value.connected) {
+                log("GATT connection attempt timed out (12s).")
+                try {
+                    bluetoothGatt?.disconnect()
+                    bluetoothGatt?.close()
+                } catch (_: Exception) {}
+                bluetoothGatt = null
+                _state.value = _state.value.copy(
+                    connecting = false,
+                    statusBanner = "Watchy not awake. Press SW3 (Weather) or SW4 (BLE Remote)."
+                )
+            }
+        }
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
+                connectTimeoutJob?.cancel()
                 log("GATT Connected! Refreshing cache & requesting MTU 517...")
                 refreshGattCache(gatt)
                 val mtuRequested = gatt.requestMtu(517)
@@ -309,12 +453,18 @@ class WatchyBleManager(private val context: Context) {
                     gatt.discoverServices()
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                connectTimeoutJob?.cancel()
                 log("Disconnected from Watchy (status=$status).")
                 pollJob?.cancel()
+                lastSentVolumePct = -1
+                lastWeatherReqSeq = "0"
+                screenNeedsRefresh = false
                 pendingReadCont?.resume(null)
                 pendingReadCont = null
                 pendingWriteCont?.resume(false)
                 pendingWriteCont = null
+                pendingDescWriteCont?.resume(false)
+                pendingDescWriteCont = null
                 if (serviceRefreshRetries == 2 && _state.value.connecting) {
                     return
                 }
@@ -383,14 +533,20 @@ class WatchyBleManager(private val context: Context) {
 
             scope.launch {
                 bleMutex.withLock {
-                    readTelemetryUnlocked()
+                    enableStatusNotificationsUnlocked(gatt)
+                    val weatherRequested = readTelemetryUnlocked()
                     syncPhoneTimeUnlocked()
+                    syncPhoneVolumeUnlocked(force = true)
                     // If Watchy is in BLE remote mode (mode == 1), switch it to WATCH mode
                     if (watchMode == "1") {
                         writeCharString(charTime, "MODE:WATCH")
                         delay(280L)
                     }
-                    readScreenUnlocked()
+                    // If Watchy already has a pending weather request, release bleMutex immediately
+                    // so fetchAndPushWeather() can push without waiting 3-5s for the stale screen transfer
+                    if (!weatherRequested && isForeground) {
+                        readScreenUnlocked()
+                    }
                 }
                 startPolling()
             }
@@ -430,6 +586,83 @@ class WatchyBleManager(private val context: Context) {
             pendingWriteCont = null
             cont?.resume(status == BluetoothGatt.GATT_SUCCESS)
         }
+
+        override fun onDescriptorWrite(
+            gatt: BluetoothGatt,
+            descriptor: BluetoothGattDescriptor,
+            status: Int
+        ) {
+            val cont = pendingDescWriteCont
+            pendingDescWriteCont = null
+            cont?.resume(status == BluetoothGatt.GATT_SUCCESS)
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onCharacteristicChanged(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic
+        ) {
+            @Suppress("DEPRECATION")
+            handleStatusNotification(characteristic.uuid, characteristic.value)
+        }
+
+        override fun onCharacteristicChanged(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray
+        ) {
+            handleStatusNotification(characteristic.uuid, value)
+        }
+    }
+
+    private fun handleStatusNotification(uuid: UUID, value: ByteArray?) {
+        if (uuid != CHAR_STATUS_UUID || value == null) return
+        val sStr = String(value, StandardCharsets.UTF_8)
+        val parts = sStr.split(",")
+        if (parts.size < 4) return
+        val pct = parts[0]
+        val volt = parts[1]
+        val steps = parts[2]
+        val chg = parts[3] == "1"
+        val seq = if (parts.size >= 5) parts[4] else _state.value.frameSeq
+        val mode = if (parts.size >= 6) parts[5] else watchMode
+        val reqSeq = if (parts.size >= 7) parts[6].trim() else "0"
+        watchMode = mode
+        _state.value = _state.value.copy(
+            batteryText = "$pct% (${volt}V)" + if (chg) " ⚡" else "",
+            stepsText = steps,
+            frameSeq = seq
+        )
+        if (reqSeq == "0") {
+            lastWeatherReqSeq = "0"
+        } else if (reqSeq != lastWeatherReqSeq) {
+            lastWeatherReqSeq = reqSeq
+            log("Watchy requested weather (seq $reqSeq) via notify — fetching immediately...")
+            autoFetchAndPushWeatherUnlocked()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private suspend fun enableStatusNotificationsUnlocked(gatt: BluetoothGatt) {
+        val ch = charStatus ?: return
+        gatt.setCharacteristicNotification(ch, true)
+        val cccd = ch.getDescriptor(CCCD_UUID) ?: return
+        withTimeoutOrNull(3000L) {
+            suspendCancellableCoroutine<Boolean> { cont ->
+                pendingDescWriteCont = cont
+                val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
+                        BluetoothStatusCodes.SUCCESS
+                } else {
+                    cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    gatt.writeDescriptor(cccd)
+                }
+                if (!started) {
+                    pendingDescWriteCont = null
+                    cont.resume(false)
+                }
+            }
+        }
     }
 
     private suspend fun readCharBytes(c: BluetoothGattCharacteristic?): ByteArray? {
@@ -464,7 +697,8 @@ class WatchyBleManager(private val context: Context) {
         } ?: false
     }
 
-    private suspend fun readTelemetryUnlocked() {
+    private suspend fun readTelemetryUnlocked(): Boolean {
+        var weatherRequested = false
         writeCharString(charTime, "SCR:END")
         readCharBytes(charTime)?.let { bytes ->
             val tStr = String(bytes, StandardCharsets.UTF_8)
@@ -482,15 +716,18 @@ class WatchyBleManager(private val context: Context) {
                 val chg = parts[3] == "1"
                 val seq = if (parts.size >= 5) parts[4] else _state.value.frameSeq
                 val mode = if (parts.size >= 6) parts[5] else "0"
-                val reqSeq = if (parts.size >= 7) parts[6] else "0"
+                val reqSeq = if (parts.size >= 7) parts[6].trim() else "0"
                 watchMode = mode
                 _state.value = _state.value.copy(
                     batteryText = "$pct% (${volt}V)" + if (chg) " ⚡" else "",
                     stepsText = steps,
                     frameSeq = seq
                 )
-                if (reqSeq != "0" && reqSeq != lastWeatherReqSeq) {
+                if (reqSeq == "0") {
+                    lastWeatherReqSeq = "0"
+                } else if (reqSeq != lastWeatherReqSeq) {
                     lastWeatherReqSeq = reqSeq
+                    weatherRequested = true
                     autoFetchAndPushWeatherUnlocked()
                 }
             }
@@ -546,6 +783,7 @@ class WatchyBleManager(private val context: Context) {
                 )
             }
         }
+        return weatherRequested
     }
 
     private suspend fun readScreenUnlocked() {
@@ -575,9 +813,13 @@ class WatchyBleManager(private val context: Context) {
         pollJob?.cancel()
         pollJob = scope.launch {
             while (isActive && _state.value.connected) {
-                delay(1500L)
+                delay(if (isForeground) 1500L else 5000L)
                 if (!bleMutex.isLocked) {
                     bleMutex.withLock {
+                        val volPct = getPhoneMediaVolumePct()
+                        if (volPct >= 0 && volPct != lastSentVolumePct) {
+                            syncPhoneVolumeUnlocked()
+                        }
                         val bytes = readCharBytes(charStatus) ?: return@withLock
                         val parts = String(bytes, StandardCharsets.UTF_8).split(",")
                         if (parts.size >= 5) {
@@ -587,7 +829,7 @@ class WatchyBleManager(private val context: Context) {
                             val chg = parts[3] == "1"
                             val seq = parts[4]
                             val mode = if (parts.size >= 6) parts[5] else "0"
-                            val reqSeq = if (parts.size >= 7) parts[6] else "0"
+                            val reqSeq = if (parts.size >= 7) parts[6].trim() else "0"
                             watchMode = mode
                             val oldSeq = _state.value.frameSeq
                             _state.value = _state.value.copy(
@@ -595,12 +837,21 @@ class WatchyBleManager(private val context: Context) {
                                 stepsText = steps,
                                 frameSeq = seq
                             )
-                            if (reqSeq != "0" && reqSeq != lastWeatherReqSeq) {
+                            var weatherRequested = false
+                            if (reqSeq == "0") {
+                                lastWeatherReqSeq = "0"
+                            } else if (reqSeq != lastWeatherReqSeq) {
                                 lastWeatherReqSeq = reqSeq
+                                weatherRequested = true
                                 autoFetchAndPushWeatherUnlocked()
                             }
-                            if (oldSeq.isNotEmpty() && seq != oldSeq) {
-                                readScreenUnlocked()
+                            if (!weatherRequested && oldSeq.isNotEmpty() && seq != oldSeq) {
+                                if (isForeground) {
+                                    screenNeedsRefresh = false
+                                    readScreenUnlocked()
+                                } else {
+                                    screenNeedsRefresh = true
+                                }
                             }
                         }
                     }
@@ -785,10 +1036,14 @@ class WatchyBleManager(private val context: Context) {
         }
         scope.launch {
             bleMutex.withLock {
+                if (mode == "BLE") {
+                    syncPhoneVolumeUnlocked(force = true)
+                }
                 writeCharString(charTime, "MODE:$mode")
                 if (mode == "OFF") {
                     log("Stopped BLE on Watchy.")
                     pollJob?.cancel()
+                    lastSentVolumePct = -1
                     bluetoothGatt?.disconnect()
                     _state.value = _state.value.copy(connected = false, statusBanner = "BLE stopped on Watchy.")
                     return@withLock
@@ -825,9 +1080,21 @@ class WatchyBleManager(private val context: Context) {
                 writeCharString(charTime, "BTN:$btn")
                 log("Pressed SW$btn on Watchy")
                 delay(340L)
+                syncPhoneVolumeUnlocked()
                 readTelemetryUnlocked()
                 readScreenUnlocked()
             }
+        }
+    }
+
+    private suspend fun syncPhoneVolumeUnlocked(force: Boolean = false) {
+        val ch = charTime ?: return
+        val pct = getPhoneMediaVolumePct()
+        if (pct < 0) return
+        if (!force && pct == lastSentVolumePct) return
+        if (writeCharString(ch, "VOL:$pct")) {
+            lastSentVolumePct = pct
+            log("Synced phone volume via BLE: $pct%")
         }
     }
 
@@ -1057,10 +1324,16 @@ class WatchyBleManager(private val context: Context) {
                         log("Pushed weather to Watchy: $weatherPayload ($codeDesc)")
                         delay(280L)
                         readTelemetryUnlocked()
-                        readScreenUnlocked()
+                        if (isForeground) {
+                            screenNeedsRefresh = false
+                            readScreenUnlocked()
+                        } else {
+                            screenNeedsRefresh = true
+                        }
                     }
                 }
             } catch (e: Exception) {
+                lastWeatherReqSeq = "0"
                 log("Weather fetch/push failed: ${e.message}")
             }
         }

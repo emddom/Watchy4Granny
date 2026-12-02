@@ -2,7 +2,13 @@ package com.watchy4granny.twin
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.companion.AssociationInfo
+import android.companion.AssociationRequest
+import android.companion.BluetoothDeviceFilter
+import android.companion.BluetoothLeDeviceFilter
+import android.companion.CompanionDeviceManager
 import android.content.Context
+import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.location.LocationManager
@@ -11,6 +17,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -50,6 +57,7 @@ import java.net.URL
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.*
+import java.util.regex.Pattern
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
@@ -78,6 +86,30 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onStart() {
+        super.onStart()
+        WatchyCompanionService.isUiActive = true
+        WatchyCompanionService.stop(applicationContext)
+        if (::bleManager.isInitialized) {
+            bleManager.setForeground(true)
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        WatchyCompanionService.isUiActive = false
+        if (::bleManager.isInitialized) {
+            bleManager.setForeground(false)
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (::bleManager.isInitialized) {
+            bleManager.cleanup()
+        }
+    }
 }
 
 @Composable
@@ -86,12 +118,16 @@ fun WatchyDigitalTwinApp(bleManager: WatchyBleManager) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var cityQuery by remember { mutableStateOf("") }
+    var companionAssociated by remember { mutableStateOf(false) }
 
     val requiredPermissions = remember {
         buildList {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 add(Manifest.permission.BLUETOOTH_SCAN)
                 add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
             }
             add(Manifest.permission.ACCESS_FINE_LOCATION)
             add(Manifest.permission.ACCESS_COARSE_LOCATION)
@@ -104,7 +140,14 @@ fun WatchyDigitalTwinApp(bleManager: WatchyBleManager) {
         bleManager.connect()
     }
 
+    val companionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) {
+        companionAssociated = ensureCompanionPresenceObserved(context, bleManager)
+    }
+
     LaunchedEffect(Unit) {
+        companionAssociated = ensureCompanionPresenceObserved(context, bleManager)
         val btGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED &&
                 ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
@@ -268,6 +311,49 @@ fun WatchyDigitalTwinApp(bleManager: WatchyBleManager) {
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1
+                        )
+                    }
+                }
+
+                // Event-driven Background Auto-Sync (Android Companion Device Manager)
+                if (companionAssociated) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF22C55E).copy(alpha = 0.12f), RoundedCornerShape(8.dp))
+                            .border(1.dp, Color(0xFF22C55E).copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "✓ Background Auto-Sync Active — safe to close app (wakes on SW3/SW4 for Vol%, Time & Weather)",
+                            color = Color(0xFF4ADE80),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = {
+                            startCompanionAssociation(
+                                context = context,
+                                bleManager = bleManager,
+                                onIntentSender = { sender ->
+                                    companionLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                                },
+                                onAssociated = {
+                                    companionAssociated = ensureCompanionPresenceObserved(context, bleManager)
+                                }
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        border = BorderStroke(1.dp, Color(0xFF38BDF8))
+                    ) {
+                        Text(
+                            text = "⚡ Enable Background Auto-Sync (Works With App Closed)",
+                            color = Color(0xFF38BDF8),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
                 }
@@ -948,4 +1034,98 @@ suspend fun searchCityOpenMeteo(query: String, bleManager: WatchyBleManager) {
 
 fun fetchAndPushOpenMeteo(lat: Double, lon: Double, bleManager: WatchyBleManager) {
     bleManager.fetchAndPushWeather(lat, lon, auto = false)
+}
+
+@SuppressLint("MissingPermission")
+fun ensureCompanionPresenceObserved(context: Context, bleManager: WatchyBleManager): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+    val cdm = context.getSystemService(CompanionDeviceManager::class.java) ?: return false
+    return try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val associations = cdm.myAssociations
+            if (associations.isEmpty()) return false
+            for (assoc in associations) {
+                try {
+                    val mac = assoc.deviceMacAddress?.toString()
+                    if (!mac.isNullOrBlank()) {
+                        @Suppress("DEPRECATION")
+                        cdm.startObservingDevicePresence(mac)
+                    }
+                } catch (e: Exception) {
+                    bleManager.log("CDM presence observe note: ${e.message}")
+                }
+            }
+            true
+        } else {
+            @Suppress("DEPRECATION")
+            val macs = cdm.associations
+            if (macs.isEmpty()) return false
+            for (mac in macs) {
+                try {
+                    @Suppress("DEPRECATION")
+                    cdm.startObservingDevicePresence(mac)
+                } catch (_: Exception) {}
+            }
+            true
+        }
+    } catch (e: Exception) {
+        bleManager.log("CDM check error: ${e.message}")
+        false
+    }
+}
+
+@SuppressLint("MissingPermission")
+fun startCompanionAssociation(
+    context: Context,
+    bleManager: WatchyBleManager,
+    onIntentSender: (IntentSender) -> Unit,
+    onAssociated: () -> Unit
+) {
+    val cdm = context.getSystemService(CompanionDeviceManager::class.java)
+    if (cdm == null) {
+        bleManager.log("CompanionDeviceManager unavailable on this phone.")
+        return
+    }
+    bleManager.log("Press SW4 on Watchy, then pick Watchy4Granny in Android's companion dialog...")
+    val bleFilter = BluetoothLeDeviceFilter.Builder()
+        .setNamePattern(Pattern.compile("Watchy4Granny"))
+        .build()
+    val btFilter = BluetoothDeviceFilter.Builder()
+        .setNamePattern(Pattern.compile("Watchy4Granny"))
+        .build()
+    val request = AssociationRequest.Builder()
+        .addDeviceFilter(bleFilter)
+        .addDeviceFilter(btFilter)
+        .setSingleDevice(true)
+        .build()
+
+    val callback = object : CompanionDeviceManager.Callback() {
+        override fun onAssociationPending(intentSender: IntentSender) {
+            onIntentSender(intentSender)
+        }
+
+        override fun onAssociationCreated(associationInfo: AssociationInfo) {
+            bleManager.log("Background Auto-Sync associated with Watchy4Granny!")
+            onAssociated()
+        }
+
+        @Deprecated("Deprecated in API 33")
+        override fun onDeviceFound(chooserLauncher: IntentSender) {
+            onIntentSender(chooserLauncher)
+        }
+
+        override fun onFailure(error: CharSequence?) {
+            bleManager.log("Companion association failed: ${error ?: "cancelled"}. Press SW4 on Watchy & retry.")
+        }
+    }
+
+    try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            cdm.associate(request, context.mainExecutor, callback)
+        } else {
+            cdm.associate(request, callback, null)
+        }
+    } catch (e: Exception) {
+        bleManager.log("Companion association error: ${e.message}")
+    }
 }
