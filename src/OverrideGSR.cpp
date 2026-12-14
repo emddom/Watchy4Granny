@@ -49,12 +49,14 @@ static bool bleInitialized = false;
 static bool bleConnected = false;
 static bool screenReadMode = false;
 static bool bleWeatherPending = false;
+static uint8_t bleWeatherReqType = 0; // 0 = none, 1 = SW3 refresh weather, 2 = SW4 update location + weather
 static unsigned long bleWeatherReqTime = 0;
 static unsigned long lastBleWeatherNotifyTime = 0;
 static unsigned long weatherCompleteTime = 0;
 static unsigned long bleKeepAliveUntil = 0;
 static uint32_t screenFrameSeq = 1;
 RTC_DATA_ATTR uint32_t bleWeatherReqSeq = 0;
+RTC_DATA_ATTR char weatherLocationName[40] = "";
 static volatile uint32_t weatherDataVersion = 0;
 static uint32_t lastDrawnWeatherVersion = 0;
 static unsigned long bleStartTime = 0;
@@ -89,6 +91,51 @@ static String formatTwinTime() {
     return String(buf);
 }
 
+static constexpr const char* NVS_KEY_LOC_NAME = "GSR-LocName";
+
+static String sanitizeAsciiName(const String& raw) {
+    String out = "";
+    bool prevSpace = false;
+    for (size_t i = 0; i < raw.length(); i++) {
+        unsigned char c = (unsigned char)raw[i];
+        if (c == ',' || c == '"' || c == '\\') continue;
+        if (c >= 0x20 && c <= 0x7E) {
+            if (c == ' ') {
+                if (out.length() == 0 || prevSpace) continue;
+                prevSpace = true;
+            } else {
+                prevSpace = false;
+            }
+            out += (char)c;
+            if (out.length() >= sizeof(weatherLocationName) - 1) break;
+        }
+    }
+    out.trim();
+    return out;
+}
+
+static void saveWeatherLocationName(const String& rawName, bool persistNvs = true) {
+    String clean = sanitizeAsciiName(rawName);
+    if (clean.length() == 0) return;
+    if (strncmp(weatherLocationName, clean.c_str(), sizeof(weatherLocationName)) != 0) {
+        strncpy(weatherLocationName, clean.c_str(), sizeof(weatherLocationName) - 1);
+        weatherLocationName[sizeof(weatherLocationName) - 1] = '\0';
+        if (persistNvs) {
+            NVS.setString(NVS_KEY_LOC_NAME, clean);
+            NVS.commit();
+        }
+    }
+}
+
+static String extractFieldAfterNthComma(const String& s, int n) {
+    int pos = -1;
+    for (int i = 0; i < n; i++) {
+        pos = s.indexOf(',', pos + 1);
+        if (pos < 0) return "";
+    }
+    return s.substring(pos + 1);
+}
+
 static String formatTwinLocation() {
     if (!uiSM.watchy) return "59.446008,24.737912";
     double lat = uiSM.watchy->getWeatherLatitude(true);
@@ -99,8 +146,12 @@ static String formatTwinLocation() {
         lat = 59.446008;
         lon = 24.737912;
     }
-    char buf[40];
-    snprintf(buf, sizeof(buf), "%.6f,%.6f", lat, lon);
+    char buf[88];
+    if (weatherLocationName[0] != '\0') {
+        snprintf(buf, sizeof(buf), "%.6f,%.6f,%s", lat, lon, weatherLocationName);
+    } else {
+        snprintf(buf, sizeof(buf), "%.6f,%.6f", lat, lon);
+    }
     return String(buf);
 }
 
@@ -120,7 +171,7 @@ static String formatTwinWeather() {
 }
 
 static String formatTwinStatus() {
-    if (!uiSM.watchy) return "0,0.00,0,0,0,0,0";
+    if (!uiSM.watchy) return "0,0.00,0,0,0,0,0,0";
     float v = WatchyGSR::getBatteryVoltage();
     int pct = 0;
     if (v >= 4.20f) pct = 100;
@@ -129,10 +180,11 @@ static String formatTwinStatus() {
     uint32_t steps = uiSM.watchy->CurrentStepCount();
     int chg = (uiSM.watchy->GetBatteryState() == 3) ? 1 : 0;
     int mode = showingBleRemote ? 1 : (showingWeather ? 2 : 0);
-    char buf[72];
-    snprintf(buf, sizeof(buf), "%d,%.2f,%lu,%d,%lu,%d,%lu",
+    char buf[80];
+    snprintf(buf, sizeof(buf), "%d,%.2f,%lu,%d,%lu,%d,%lu,%u",
              pct, v, (unsigned long)steps, chg, (unsigned long)screenFrameSeq, mode,
-             (unsigned long)(bleWeatherPending ? bleWeatherReqSeq : 0));
+             (unsigned long)(bleWeatherPending ? bleWeatherReqSeq : 0),
+             (unsigned int)(bleWeatherPending ? bleWeatherReqType : 0));
     return String(buf);
 }
 
@@ -245,11 +297,25 @@ class WatchyTwinCharCallbacks : public NimBLECharacteristicCallbacks {
             uiSM.watchy->refreshBleActivity();
             int commaIdx = val.indexOf(',');
             if (commaIdx > 0) {
+                int comma2 = val.indexOf(',', commaIdx + 1);
                 double lat = val.substring(0, commaIdx).toDouble();
-                double lon = val.substring(commaIdx + 1).toDouble();
+                double lon = (comma2 > 0)
+                    ? val.substring(commaIdx + 1, comma2).toDouble()
+                    : val.substring(commaIdx + 1).toDouble();
                 uiSM.watchy->SetWeatherLocationFromBLE(lat, lon);
+                if (comma2 > 0) {
+                    String locName = val.substring(comma2 + 1);
+                    locName.trim();
+                    if (locName.length() > 0) {
+                        saveWeatherLocationName(locName);
+                    }
+                }
                 setCharString(pChar, formatTwinLocation());
                 bleLastAction = "Loc Updated";
+                if (showingWeather && !bleWeatherPending) {
+                    weatherDataVersion++;
+                    uiSM.watchy->UpdateScreen(true);
+                }
             }
         } else if (uuid == TWIN_CHAR_WEAT_UUID) {
             uiSM.watchy->refreshBleActivity();
@@ -257,7 +323,16 @@ class WatchyTwinCharCallbacks : public NimBLECharacteristicCallbacks {
             unsigned int cond = 0, hum = 0, pres = 1013;
             float elev = 0;
             if (sscanf(val.c_str(), "%f,%f,%u,%u,%f,%u,%f", &tempC, &feelsC, &cond, &hum, &windMs, &pres, &elev) >= 5) {
+                String locName = extractFieldAfterNthComma(val, 7);
+                locName.trim();
+                if (locName.length() > 0) {
+                    saveWeatherLocationName(locName);
+                    if (bleTwinLocChar) {
+                        setCharString(bleTwinLocChar, formatTwinLocation());
+                    }
+                }
                 bleWeatherPending = false;
+                bleWeatherReqType = 0;
                 bleWeatherReqTime = 0;
                 lastBleWeatherNotifyTime = 0;
                 weatherReceivedTime = (WatchTime.UTC_RAW > 0) ? WatchTime.UTC_RAW : time(nullptr);
@@ -356,6 +431,12 @@ void OverrideGSR::InsertDefaults() {
 void OverrideGSR::InsertPost() {
     SetWeatherInterval(0); // Disable automatic background WiFi weather polling
     CancelWeather();
+    if (weatherLocationName[0] == '\0') {
+        String savedLoc = NVS.getString(NVS_KEY_LOC_NAME);
+        if (savedLoc.length() > 0) {
+            saveWeatherLocationName(savedLoc, false);
+        }
+    }
 }
 
 void OverrideGSR::InsertInitWatchStyle(uint8_t StyleID) {
@@ -613,24 +694,30 @@ void OverrideGSR::drawWatchFace() {
 
             display.setFont(&aAntiCorona12pt7b);
             if (bleWeatherPending) {
-                display.setCursor(15, 80);
+                display.setCursor(15, 76);
                 display.print(bleConnected ? "SYNCING BLE..." : "BLE WAITING...");
                 display.setFont(&aAntiCorona10pt7b);
-                display.setCursor(10, 115);
-                display.print(bleConnected ? "Fetching on Twin" : "Open Digital Twin");
-                display.setCursor(10, 140);
-                display.print("SW3: Re-request");
-                display.setCursor(10, 165);
+                display.setCursor(10, 108);
+                display.print(bleConnected
+                    ? (bleWeatherReqType == 2 ? "Updating Loc+Weat" : "Fetching on Twin")
+                    : "Open Digital Twin");
+                display.setCursor(10, 134);
+                display.print("SW3: Refresh Weat");
+                display.setCursor(10, 160);
+                display.print("SW4: Update Loc");
+                display.setCursor(10, 186);
                 display.print("SW2: Back / Exit");
             } else {
-                display.setCursor(20, 80);
+                display.setCursor(20, 76);
                 display.print("NO DATA YET");
                 display.setFont(&aAntiCorona10pt7b);
-                display.setCursor(15, 115);
+                display.setCursor(10, 108);
                 display.print("Open Twin App or");
-                display.setCursor(15, 140);
+                display.setCursor(10, 134);
                 display.print("SW3: Fetch Weather");
-                display.setCursor(15, 165);
+                display.setCursor(10, 160);
+                display.print("SW4: Update Loc");
+                display.setCursor(10, 186);
                 display.print("SW2: Back / Exit");
             }
         } else {
@@ -671,8 +758,46 @@ void OverrideGSR::drawWatchFace() {
             }
             display.print(coordStr);
 
+            // Nearest town / village / station name (replaces Elevation)
             display.setCursor(5, 98);
-            display.print("Elevation " + String(GetWeatherElevation()) + (IsMetric() ? " m" : " ft"));
+            String locLine = "Loc --";
+            if (weatherLocationName[0] != '\0') {
+                String rawLoc = String(weatherLocationName);
+                String prefixed = "Loc " + rawLoc;
+                if (bleWeatherPending && bleWeatherReqType == 2) {
+                    prefixed += " *";
+                }
+                int16_t lx1, ly1;
+                uint16_t lw, lh;
+                display.getTextBounds(prefixed, 0, 0, &lx1, &ly1, &lw, &lh);
+                if (lw <= 190) {
+                    locLine = prefixed;
+                } else {
+                    String plain = rawLoc;
+                    if (bleWeatherPending && bleWeatherReqType == 2) {
+                        plain += " *";
+                    }
+                    display.getTextBounds(plain, 0, 0, &lx1, &ly1, &lw, &lh);
+                    if (lw <= 190) {
+                        locLine = plain;
+                    } else {
+                        String trimmed = rawLoc;
+                        String suffix = (bleWeatherPending && bleWeatherReqType == 2) ? ".. *" : "..";
+                        while (trimmed.length() > 1) {
+                            trimmed.remove(trimmed.length() - 1);
+                            String candidate = trimmed + suffix;
+                            display.getTextBounds(candidate, 0, 0, &lx1, &ly1, &lw, &lh);
+                            if (lw <= 190) {
+                                locLine = candidate;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if (bleWeatherPending && bleWeatherReqType == 2) {
+                locLine = "Loc -- *";
+            }
+            display.print(locLine);
 
             display.setCursor(5, 121);
             display.print("Humidity " + String(GetWeatherHumidity()) + "%");
@@ -836,6 +961,7 @@ bool OverrideGSR::InsertHandlePressed(uint8_t SwitchNumber, bool &Haptic, bool &
           showingMedInfo = false;
           showingWeather = false;
           bleWeatherPending = false;
+          bleWeatherReqType = 0;
           if (callingForHelp) {
               endWiFi();
           }
@@ -849,7 +975,14 @@ bool OverrideGSR::InsertHandlePressed(uint8_t SwitchNumber, bool &Haptic, bool &
       }
       if (showingWeather && SwitchNumber == 3) { // Up / SW3 -> Refresh weather via BLE Twin
           clearWeatherCompleteTime();
-          requestBleWeather();
+          requestBleWeather(false);
+          Haptic = true;
+          Refresh = true;
+          return true;
+      }
+      if (showingWeather && SwitchNumber == 4) { // Down / SW4 -> Update location + weather via BLE Twin
+          clearWeatherCompleteTime();
+          requestBleWeather(true);
           Haptic = true;
           Refresh = true;
           return true;
@@ -956,6 +1089,7 @@ void OverrideGSR::startBleHid() {
 void OverrideGSR::stopBleHid() {
     bleMirrorMode = false;
     bleWeatherPending = false;
+    bleWeatherReqType = 0;
     bleWeatherReqTime = 0;
     lastBleWeatherNotifyTime = 0;
     screenReadMode = false;
@@ -993,6 +1127,7 @@ void OverrideGSR::tickBleTimeout() {
 
     if (bleWeatherPending && bleWeatherReqTime > 0 && millis() - bleWeatherReqTime >= 40000) {
         bleWeatherPending = false;
+        bleWeatherReqType = 0;
         bleWeatherReqTime = 0;
         lastBleWeatherNotifyTime = 0;
         if (bleTwinStatusChar) {
@@ -1022,9 +1157,10 @@ void OverrideGSR::tickBleTimeout() {
     }
 }
 
-void OverrideGSR::requestBleWeather() {
+void OverrideGSR::requestBleWeather(bool updateLocation) {
     refreshBleActivity();
     bleWeatherPending = true;
+    bleWeatherReqType = updateLocation ? 2 : 1;
     bleWeatherReqTime = millis();
     lastBleWeatherNotifyTime = millis();
     bleWeatherReqSeq++;
@@ -1126,9 +1262,9 @@ void OverrideGSR::InsertAddWeb() {
         if (showingBleRemote) currentMode = 1;
         else if (showingWeather) currentMode = 2;
 
-        char buf[256];
+        char buf[320];
         snprintf(buf, sizeof(buf),
-            "{\"battery\":%d,\"voltage\":%.2f,\"charging\":%s,\"steps\":%lu,\"time\":\"%s\",\"frameSeq\":%lu,\"mode\":%u,\"weatherReqSeq\":%lu}",
+            "{\"battery\":%d,\"voltage\":%.2f,\"charging\":%s,\"steps\":%lu,\"time\":\"%s\",\"frameSeq\":%lu,\"mode\":%u,\"weatherReqSeq\":%lu,\"weatherReqType\":%u,\"location\":\"%s\"}",
             percentage,
             voltage,
             GetBatteryState() == 3 ? "true" : "false",
@@ -1136,7 +1272,9 @@ void OverrideGSR::InsertAddWeb() {
             formatTwinTime().c_str(),
             (unsigned long)screenFrameSeq,
             currentMode,
-            (unsigned long)bleWeatherReqSeq
+            (unsigned long)(bleWeatherPending ? bleWeatherReqSeq : 0),
+            (unsigned int)(bleWeatherPending ? bleWeatherReqType : 0),
+            weatherLocationName
         );
         server.send(200, "application/json", buf);
     });
@@ -1186,7 +1324,7 @@ void OverrideGSR::InsertAddWeb() {
         }
     });
 
-    // 4. POST /api/weather - Push weather payload: temp,feels,code,hum,wind,pres
+    // 4. POST /api/weather - Push weather payload: temp,feels,code,hum,wind,pres[,elev[,locName]]
     server.on("/api/weather", HTTP_ANY, [this]() {
         recordWifiActivity();
         server.sendHeader("Access-Control-Allow-Origin", "*");
@@ -1208,7 +1346,13 @@ void OverrideGSR::InsertAddWeb() {
         unsigned int cond = 0, hum = 0, pres = 1013;
         float elev = 0;
         if (sscanf(body.c_str(), "%f,%f,%u,%u,%f,%u,%f", &tempC, &feelsC, &cond, &hum, &windMs, &pres, &elev) >= 5) {
+            String locName = extractFieldAfterNthComma(body, 7);
+            locName.trim();
+            if (locName.length() > 0) {
+                saveWeatherLocationName(locName);
+            }
             bleWeatherPending = false;
+            bleWeatherReqType = 0;
             bleWeatherReqTime = 0;
             weatherReceivedTime = (WatchTime.UTC_RAW > 0) ? WatchTime.UTC_RAW : time(nullptr);
             CancelWeather();
@@ -1218,7 +1362,47 @@ void OverrideGSR::InsertAddWeb() {
             UpdateScreen(true);
             server.send(200, "application/json", "{\"ok\":true}");
         } else {
-            server.send(400, "application/json", "{\"ok\":false,\"error\":\"Invalid format. Expected: temp,feels,code,hum,wind,pres\"}");
+            server.send(400, "application/json", "{\"ok\":false,\"error\":\"Invalid format. Expected: temp,feels,code,hum,wind,pres[,elev[,locName]]\"}");
+        }
+    });
+
+    // 4b. POST /api/location - Update weather coordinates and optional location name: lat,lon[,locName]
+    server.on("/api/location", HTTP_ANY, [this]() {
+        recordWifiActivity();
+        server.sendHeader("Access-Control-Allow-Origin", "*");
+        server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        server.sendHeader("Access-Control-Allow-Headers", "*");
+        if (server.method() == HTTP_OPTIONS) {
+            server.send(204);
+            return;
+        }
+        server.sendHeader("Connection", "close");
+        ResetOTA();
+
+        String body = server.arg("plain");
+        if (body.length() == 0 && server.hasArg("data")) {
+            body = server.arg("data");
+        }
+        body.trim();
+        int comma1 = body.indexOf(',');
+        if (comma1 > 0) {
+            int comma2 = body.indexOf(',', comma1 + 1);
+            double lat = body.substring(0, comma1).toDouble();
+            double lon = (comma2 > 0)
+                ? body.substring(comma1 + 1, comma2).toDouble()
+                : body.substring(comma1 + 1).toDouble();
+            SetWeatherLocationFromBLE(lat, lon);
+            if (comma2 > 0) {
+                String locName = body.substring(comma2 + 1);
+                locName.trim();
+                if (locName.length() > 0) {
+                    saveWeatherLocationName(locName);
+                }
+            }
+            UpdateScreen(true);
+            server.send(200, "application/json", "{\"ok\":true}");
+        } else {
+            server.send(400, "application/json", "{\"ok\":false,\"error\":\"Invalid location format. Expected: lat,lon[,locName]\"}");
         }
     });
 

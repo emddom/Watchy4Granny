@@ -438,13 +438,15 @@ class WatchyCompanionService : Service() {
         val sStr = String(value, StandardCharsets.UTF_8)
         val parts = sStr.split(",")
         val reqSeq = if (parts.size >= 7) parts[6].trim() else "0"
-        Log.i(TAG, "Status notify: $sStr (reqSeq=$reqSeq, last=$lastWeatherReqSeq)")
+        val reqType = if (parts.size >= 8) parts[7].trim() else "1"
+        Log.i(TAG, "Status notify: $sStr (reqSeq=$reqSeq, reqType=$reqType, last=$lastWeatherReqSeq)")
         if (reqSeq == "0") {
             lastWeatherReqSeq = "0"
         } else if (reqSeq != lastWeatherReqSeq) {
             lastWeatherReqSeq = reqSeq
+            val updateLoc = (reqType == "2")
             scope.launch {
-                fetchAndPushWeather()
+                fetchAndPushWeather(updateLocation = updateLoc)
             }
         }
     }
@@ -543,54 +545,84 @@ class WatchyCompanionService : Service() {
         val sStr = String(bytes, StandardCharsets.UTF_8)
         val parts = sStr.split(",")
         val reqSeq = if (parts.size >= 7) parts[6].trim() else "0"
-        Log.i(TAG, "Status read: $sStr (reqSeq=$reqSeq, last=$lastWeatherReqSeq)")
+        val reqType = if (parts.size >= 8) parts[7].trim() else "1"
+        Log.i(TAG, "Status read: $sStr (reqSeq=$reqSeq, reqType=$reqType, last=$lastWeatherReqSeq)")
         if (reqSeq == "0") {
             lastWeatherReqSeq = "0"
             return false
         } else if (reqSeq != lastWeatherReqSeq) {
             lastWeatherReqSeq = reqSeq
+            val updateLoc = (reqType == "2")
             scope.launch {
-                fetchAndPushWeather()
+                fetchAndPushWeather(updateLocation = updateLoc)
             }
             return true
         }
         return false
     }
 
-    private suspend fun fetchAndPushWeather() {
+    private suspend fun fetchAndPushWeather(updateLocation: Boolean = false) {
         try {
             var lat: Double? = null
             var lon: Double? = null
+            var locName = ""
 
-            bleMutex.withLock {
-                readCharBytes(charLoc)?.let { bytes ->
-                    val parts = String(bytes, StandardCharsets.UTF_8).split(",")
-                    if (parts.size >= 2) {
-                        val lt = parts[0].trim().toDoubleOrNull()
-                        val ln = parts[1].trim().toDoubleOrNull()
-                        if (lt != null && ln != null && lt in -90.0..90.0 && ln in -180.0..180.0 && (lt != 0.0 || ln != 0.0) && lt != 720.0) {
-                            lat = lt
-                            lon = ln
+            if (updateLocation) {
+                val phoneLoc = WeatherLocationHelper.getCurrentPhoneLocation(this@WatchyCompanionService)
+                if (phoneLoc != null) {
+                    lat = phoneLoc.first
+                    lon = phoneLoc.second
+                    Log.i(TAG, "SW4 background GPS fix: $lat, $lon")
+                } else {
+                    val cached = WeatherLocationHelper.loadCachedPhoneLocation(this@WatchyCompanionService)
+                    if (cached != null) {
+                        lat = cached.lat
+                        lon = cached.lon
+                        Log.i(TAG, "SW4 background fallback to cached phone GPS: $lat, $lon")
+                    }
+                }
+            }
+
+            if (lat == null || lon == null) {
+                bleMutex.withLock {
+                    readCharBytes(charLoc)?.let { bytes ->
+                        val parts = String(bytes, StandardCharsets.UTF_8).split(",")
+                        if (parts.size >= 2) {
+                            val lt = parts[0].trim().toDoubleOrNull()
+                            val ln = parts[1].trim().toDoubleOrNull()
+                            if (WeatherLocationHelper.isValidCoordinates(lt, ln)) {
+                                lat = lt
+                                lon = ln
+                                if (parts.size >= 3 && !updateLocation) {
+                                    locName = WeatherLocationHelper.sanitizeLocationNameForWatchy(parts[2].trim())
+                                }
+                            }
                         }
                     }
                 }
             }
 
             if (lat == null || lon == null) {
-                try {
-                    val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-                    val loc = lm?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                        ?: lm?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-                        ?: lm?.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER)
-                    if (loc != null) {
-                        lat = loc.latitude
-                        lon = loc.longitude
-                    }
-                } catch (_: Exception) {}
+                val phoneLoc = WeatherLocationHelper.getCurrentPhoneLocation(this@WatchyCompanionService)
+                if (phoneLoc != null) {
+                    lat = phoneLoc.first
+                    lon = phoneLoc.second
+                }
             }
 
             val finalLat = lat ?: 59.446008
             val finalLon = lon ?: 24.737912
+
+            if (updateLocation || locName.isBlank()) {
+                locName = WeatherLocationHelper.reverseGeocodeLocationName(
+                    this@WatchyCompanionService,
+                    finalLat,
+                    finalLon
+                )
+            }
+            if (locName.isNotBlank()) {
+                WeatherLocationHelper.saveCachedPhoneLocation(this@WatchyCompanionService, finalLat, finalLon, locName)
+            }
 
             val urlStr = String.format(
                 Locale.US,
@@ -612,15 +644,23 @@ class WatchyCompanionService : Service() {
             val windMs = String.format(Locale.US, "%.1f", current.getDouble("wind_speed_10m"))
             val pres = current.getDouble("surface_pressure").roundToInt()
 
-            val weatherPayload = "$tempC,$feelsC,$code,$hum,$windMs,$pres,$elev"
-            val locPayload = String.format(Locale.US, "%.6f,%.6f", finalLat, finalLon)
+            val weatherPayload = if (locName.isNotEmpty()) {
+                "$tempC,$feelsC,$code,$hum,$windMs,$pres,$elev,$locName"
+            } else {
+                "$tempC,$feelsC,$code,$hum,$windMs,$pres,$elev"
+            }
+            val locPayload = if (locName.isNotEmpty()) {
+                String.format(Locale.US, "%.6f,%.6f,%s", finalLat, finalLon, locName)
+            } else {
+                String.format(Locale.US, "%.6f,%.6f", finalLat, finalLon)
+            }
 
             bleMutex.withLock {
                 if (!gattReady) return@withLock
                 writeCharString(charLoc, locPayload)
                 writeCharString(charWeat, weatherPayload)
                 syncPhoneTimeUnlocked()
-                Log.i(TAG, "Background pushed weather: $weatherPayload")
+                Log.i(TAG, "Background pushed weather: $weatherPayload (loc=$locPayload)")
             }
         } catch (e: Exception) {
             lastWeatherReqSeq = "0"

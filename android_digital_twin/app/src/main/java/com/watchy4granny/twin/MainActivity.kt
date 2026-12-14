@@ -157,6 +157,13 @@ fun WatchyDigitalTwinApp(bleManager: WatchyBleManager) {
         if (btGranted) {
             bleManager.connect()
         }
+        val locGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (locGranted) {
+            launch(Dispatchers.IO) {
+                WeatherLocationHelper.getCurrentPhoneLocation(context)
+            }
+        }
     }
 
     Column(
@@ -489,10 +496,34 @@ fun WatchyDigitalTwinApp(bleManager: WatchyBleManager) {
                         modifier = Modifier.weight(1f)
                     )
                     Button(
-                        onClick = { readPhoneGps(context, bleManager) },
+                        onClick = {
+                            scope.launch {
+                                readPhoneGps(context, bleManager)
+                            }
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF334155))
                     ) {
                         Text("GPS", color = Color.White, fontSize = 12.sp)
+                    }
+                }
+
+                if (state.locationName.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF0F172A), RoundedCornerShape(8.dp))
+                            .border(1.dp, Color(0xFF334155), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Location Name:", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                        Text(
+                            text = state.locationName,
+                            color = Color(0xFF38BDF8),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
 
@@ -597,7 +628,11 @@ fun WatchyDigitalTwinApp(bleManager: WatchyBleManager) {
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         StatTile("WIND / HUMIDITY", "${state.weatherParsedWind} | ${state.weatherParsedHumidity}", Modifier.weight(1f))
-                        StatTile("PRESSURE / ELEV", "${state.weatherParsedPressure} | ${state.weatherParsedElevation}", Modifier.weight(1f))
+                        StatTile(
+                            "PRESSURE / LOC",
+                            "${state.weatherParsedPressure} | ${state.locationName.ifEmpty { state.weatherParsedElevation.ifEmpty { "--" } }}",
+                            Modifier.weight(1f)
+                        )
                     }
 
                     // Weather Strings & Raw JSON
@@ -983,22 +1018,26 @@ fun StatusPill(connected: Boolean, connecting: Boolean, isWifi: Boolean = false)
 }
 
 @SuppressLint("MissingPermission")
-fun readPhoneGps(context: Context, bleManager: WatchyBleManager) {
-    try {
-        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-        val loc = lm?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-            ?: lm?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-            ?: lm?.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER)
-        if (loc != null) {
-            val lat = String.format(Locale.US, "%.6f", loc.latitude)
-            val lon = String.format(Locale.US, "%.6f", loc.longitude)
-            bleManager.updateCoordinatesInputs(lat, lon)
-            bleManager.log("Got phone GPS: $lat, $lon")
-        } else {
-            bleManager.log("No cached GPS fix found — use City Search or enable Location.")
+suspend fun readPhoneGps(context: Context, bleManager: WatchyBleManager) {
+    withContext(Dispatchers.IO) {
+        try {
+            bleManager.log("Reading phone GPS...")
+            val fix = WeatherLocationHelper.getCurrentPhoneLocation(context)
+            if (fix != null) {
+                val lat = String.format(Locale.US, "%.6f", fix.first)
+                val lon = String.format(Locale.US, "%.6f", fix.second)
+                val locName = WeatherLocationHelper.reverseGeocodeLocationName(context, fix.first, fix.second)
+                if (locName.isNotEmpty()) {
+                    WeatherLocationHelper.saveCachedPhoneLocation(context, fix.first, fix.second, locName)
+                }
+                bleManager.updateCoordinatesInputs(lat, lon, locName)
+                bleManager.log("Got phone GPS: ${if (locName.isNotEmpty()) "$locName ($lat, $lon)" else "$lat, $lon"}")
+            } else {
+                bleManager.log("No GPS fix found — use City Search or enable Location.")
+            }
+        } catch (e: Exception) {
+            bleManager.log("GPS error: ${e.message}")
         }
-    } catch (e: Exception) {
-        bleManager.log("GPS error: ${e.message}")
     }
 }
 
@@ -1024,7 +1063,7 @@ suspend fun searchCityOpenMeteo(query: String, bleManager: WatchyBleManager) {
             val country = first.optString("country", "")
             val lat = String.format(Locale.US, "%.6f", first.getDouble("latitude"))
             val lon = String.format(Locale.US, "%.6f", first.getDouble("longitude"))
-            bleManager.updateCoordinatesInputs(lat, lon)
+            bleManager.updateCoordinatesInputs(lat, lon, name)
             bleManager.log("Found: $name, $country ($lat, $lon)")
         } catch (e: Exception) {
             bleManager.log("City search error: ${e.message}")

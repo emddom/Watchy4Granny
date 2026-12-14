@@ -351,7 +351,15 @@ void WeatherState::handleButton(StateMachine* sm, uint8_t button) {
         usm->watchy->SetTurbo();
         Button = 0;
         if (usm->watchy) usm->watchy->clearWeatherCompleteTime();
-        usm->watchy->requestBleWeather();
+        usm->watchy->requestBleWeather(false);
+        // Fast partial refresh to show '*' immediately when weather data is already drawn
+        usm->watchy->UpdateScreen(!usm->watchy->IsWeatherReady());
+    } else if (button == 4) { // Down -> update location + refresh weather via BLE Twin
+        while (usm->watchy->getButtonPins() != 0) { delay(10); }
+        usm->watchy->SetTurbo();
+        Button = 0;
+        if (usm->watchy) usm->watchy->clearWeatherCompleteTime();
+        usm->watchy->requestBleWeather(true);
         // Fast partial refresh to show '*' immediately when weather data is already drawn
         usm->watchy->UpdateScreen(!usm->watchy->IsWeatherReady());
     }

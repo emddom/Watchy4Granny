@@ -169,7 +169,7 @@ Instead of relying on a monolithic procedural loop, Watchy4Granny introduces two
    * **`ShowButtonsState`**: Sets `showingButtons = true` and records `showButtonsStartTime = millis()`. Keeps the display awake for 10 seconds (resetting the timer if a button is held down), ignores presses during the first 1,000ms to prevent button bounce from menu selection, and returns to `WatchfaceState` on any subsequent button press or after 10 seconds.
    * **`FindFoneState`**: Sets `callingForHelp = true` and requests WiFi via `watchy->AskForWiFi()`. Once connected, `OverrideGSR::InsertWiFi()` performs an HTTPS `GET` request to the IFTTT Maker webhook (`find_phone`), sets `helpRequested = true` (`PHONE PINGED!`), and releases WiFi. If WiFi fails, `OverrideGSR::InsertWiFiEnding()` sets `wifiFailed = true` (`WIFI FAILED!`). Pressing `SW2` (Back) cancels and returns to `WatchfaceState`.
    * **`MedInfoState`**: Sets `showingMedInfo = true`, keeps the display awake, and renders centered `MEDICAL INFO` with auto-scaled typography (`aAntiCorona11pt7b` or `10pt7b` if the name exceeds 180px width). Pressing `SW2` returns to `WatchfaceState`.
-   * **`WeatherState`**: Displays the dedicated Open-Meteo weather report with condition icon before temperature, inline feels-like temperature `tempC (feelsC)`, coordinates `Lat/Lng: XX.X / YY.Y`, ground elevation (`Elevation: X m`), humidity, wind speed, and pressure. Pressing `SW3` initiates an on-demand BLE weather request (`WEATHER *`), signalling the Digital Twin. Keeps the watch awake while fetch is ongoing, holds for 5 seconds after sync completes (clearing `*`), and extends BLE keep-alive for 10 seconds on exit to allow the Twin to capture the updated screen. When disconnected from the Digital Twin, automatic background WiFi weather polling is suppressed (`WeatherData.Interval = 0`) to prevent blocking network retry loops and 15-minute display update freezes.
+   * **`WeatherState`**: Displays the dedicated Open-Meteo weather report with condition icon before temperature, inline feels-like temperature `tempC (feelsC)`, sky condition name, coordinates `Lat/Lng XX.XXX/YY.YYY`, nearest village/town/station **Location Name** (`Loc <Name>`, persisted in NVS), humidity, wind speed, pressure, and age (`upd X min`). Pressing `SW3` initiates a BLE weather refresh for the saved location (`reqType = 1`); pressing `SW4` requests the Digital Twin to update both location (`Lat/Lng` + reverse-geocoded Location Name from phone GPS) and weather (`reqType = 2`). Keeps the watch awake while fetch is ongoing, clears `*` immediately on sync, and extends BLE keep-alive for 10 seconds on exit so the Twin can capture the updated screen. When disconnected from the Digital Twin, automatic background WiFi weather polling is suppressed (`WeatherData.Interval = 0`).
    * **`BleRemoteState`**: Exposes BLE HID Media Control (`SW3` = Vol+, `SW4` = Vol-, `SW1` = Play/Pause) alongside the Digital Twin GATT service. Extends BLE keep-alive on exit so the Twin can poll final telemetry.
    * **`SuspendState`**: Triggered in `OverrideGSR::InsertOnMinute()` when calculated battery percentage (`3.30V` = 0%, `4.20V` = 100%) is `<= GetSuspendLevel()` and not charging (`GetBatteryState() != 3`). Blocks all normal button presses. When plugged into USB power (`GetBatteryState() == 3`), keeps the watch awake to display charging progress, suspension timestamp, step count, timer state, and a blinking `*` prompt near `SW3` so pressing `SW3` wakes the watch back to `WatchfaceState`.
 
@@ -201,7 +201,7 @@ stateDiagram-v2
         FindFoneState --> WatchfaceState : SW2 (Back) / 20s Timeout / Webhook Done
         MedInfoState --> WatchfaceState : SW2 (Back) / 20s Inactivity Timeout
         WeatherState --> WatchfaceState : SW2 (Back) / 20s Inactivity / 5s Post-Sync
-        WeatherState --> WeatherState : SW3 (Up - Request BLE Weather from Twin)
+        WeatherState --> WeatherState : SW3 (Up - Refresh Weather) / SW4 (Down - Update Loc + Weather)
         BleRemoteState --> WatchfaceState : SW2 (Back) / 20s Inactivity Timeout
         BleRemoteState --> BleRemoteState : SW3 (Vol+) / SW4 (Vol-) / SW1 (Play/Pause)
         SuspendState --> WatchfaceState : SW3 (Up) while Charging
@@ -216,19 +216,20 @@ Watchy exposes a custom BLE GATT service (`19b10000-e8f2-537e-4f6c-d104768a1214`
 
 * **Status Characteristic (`19b10004-e8f2-537e-4f6c-d104768a1214`) [Read / Notify]**:
   Publishes comma-separated telemetry in the format:
-  `batteryPct,batteryVoltage,steps,charging,screenFrameSeq,mode,bleWeatherReqSeq`
+  `batteryPct,batteryVoltage,steps,charging,screenFrameSeq,mode,bleWeatherReqSeq,bleWeatherReqType`
   * `batteryPct`: Battery percentage (0–100%).
   * `batteryVoltage`: Instantaneous battery voltage (e.g. `4.12`).
   * `steps`: Current daily step count.
   * `charging`: Charging status boolean (`1` = charging, `0` = on battery).
-  * `screenFrameSeq`: Incremental frame counter bumped on every e-paper display refresh (`InsertPostDraw`). The Twin compares `screenFrameSeq != oldSeq` to initiate an automatic 5,000-byte screen capture chunked via `SCR:offset,len` commands (`TWIN_CHAR_SCREEN_UUID`).
+  * `screenFrameSeq`: Incremental frame counter bumped on every e-paper display refresh (`InsertPostDraw`). The Twin compares `screenFrameSeq != oldSeq` to initiate an automatic 5,000-byte screen capture chunked via `SCR:offset,len` commands (`TWIN_CHAR_TIME_UUID`).
   * `mode`: Active UI screen mode (`0` = Watchface, `1` = BLE Remote, `2` = Weather).
-  * `bleWeatherReqSeq`: Incremental sequence counter set when the user triggers a manual weather refresh (`SW3`). When `> 0`, the Digital Twin fetches current Open-Meteo weather and pushes it back via `TWIN_CHAR_WEAT_UUID`. Automatically resets to `0` once weather is acknowledged.
+  * `bleWeatherReqSeq`: Incremental sequence counter set when the user triggers a manual weather refresh (`SW3` or `SW4`). When `> 0`, the Digital Twin fetches current Open-Meteo weather and pushes it back via `TWIN_CHAR_WEAT_UUID`. Automatically resets to `0` once weather is acknowledged.
+  * `bleWeatherReqType`: Request type (`0` = none, `1` = `SW3` weather refresh at saved location, `2` = `SW4` update location from phone GPS + reverse-geocode town/village name + refresh weather).
 
 * **Weather Characteristic (`19b10003-e8f2-537e-4f6c-d104768a1214`) [Write]**:
-  Receives 7 comma-separated weather values from the Twin: `tempC,feelsC,humidity,windSpeed,pressure,conditionCode,elevationM`.
+  Receives comma-separated weather values from the Twin: `tempC,feelsC,wmoCode,humidity,windMs,pressure,elevationM[,locName]`.
 * **Location Characteristic (`19b10002-e8f2-537e-4f6c-d104768a1214`) [Read / Write]**:
-  Reads or sets GPS coordinates (`lat,lon`), persisted in NVS.
+  Reads or sets GPS coordinates and optional locality name (`lat,lon[,locName]`), persisted in NVS (`GSR-Options` + `GSR-LocName`).
 * **Time Characteristic (`19b10001-e8f2-537e-4f6c-d104768a1214`) [Write]**:
   Receives UNIX epoch timestamp and POSIX timezone rule from the Twin.
 * **Screen Buffer Transfer & Keep-Alive**:

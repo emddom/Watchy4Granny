@@ -27,6 +27,7 @@ Looking at the Watchy screen right-side up, the watch has 4 physical buttons on 
 ### **SW4: Down (Bottom-Right Button)**
 * **From the Watch Face:** Direct shortcut to the **BLE Remote / Digital Twin** screen (`BleRemoteState`).
 * **Inside a Menu:** Scrolls **Down** (`Menu.Item + 1`) through menu items or decreases the selected setting value.
+* **In `Weather` Screen:** Requests the Digital Twin to update the queried Weather Station's **location** (phone GPS `Lat/Lng` + nearest village/town **Location Name**) and refresh the weather information immediately.
 * **In `BLE Remote` Screen:** Sends **Volume Down** media key over BLE HID.
 
 ---
@@ -58,18 +59,19 @@ To prevent accidental button presses while wearing the watch, all assistive feat
    * **`Find Phone`**: Connects to WiFi and triggers an IFTTT webhook (`find_phone`) to ring your phone (`FINDING PHONE` -> `PHONE PINGED!`). Press **SW2 (Back)** at any time to cancel/exit.
    * **`Med Info`**: Displays emergency identification (Name, ID, Allergies, Birthdate). Press **SW2 (Back)** to return to the Watch Face.
    * **`Weather`**: Displays the dedicated Open-Meteo weather report:
-     * **Condition Icon & Temperature**: Weather condition icon displayed before the temperature, with "feels like" in small font right next to it: e.g. `[icon] 3°C (-2°C)`.
-     * **Coordinates**: Displays local coordinates `Lat/Lng` (to 1 decimal digit): e.g. `Lat/Lng: 59.4 / 24.7`.
-     * **Elevation**: Displays local ground elevation from Open-Meteo: e.g. `Elevation: 113 m` (or `ft`).
-     * **Details**: Relative humidity, wind speed in m/s (or mph), and barometric pressure in hPa.
-     * **Sync**: Automatically requests fresh data from the phone/Twin via BLE on entry; press **SW3 (Up)** to refresh manually, or **SW2 (Back)** to return to the Watch Face.
+     * **Condition Icon & Temperature**: Weather condition icon displayed before the temperature, with "feels like" in small font right next to it: e.g. `[icon] 3 C (-2 C)`.
+     * **Sky Condition**: Human-readable condition name (e.g. `Overcast`, `Moderate drizzle`).
+     * **Coordinates**: Displays local coordinates `Lat/Lng` (to 3 decimal digits): e.g. `Lat/Lng 59.446/24.738`.
+     * **Location Name**: Displays the weather station / nearest village or town name resolved by the Digital Twin: e.g. `Loc Tallinn`.
+     * **Details**: Relative humidity, wind speed in m/s (or mph), barometric pressure in hPa, and time since last update (`upd X min`).
+     * **Sync**: Press **SW3 (Up)** to refresh weather for the current saved location, **SW4 (Down)** to update both the location (`Lat/Lng` + Location Name from phone GPS) and weather via the Digital Twin, or **SW2 (Back)** to return to the Watch Face.
    * **`BLE Remote`**: Starts Bluetooth Low Energy (BLE) advertising as **`Watchy4Granny`** with both:
      1. **BLE HID Media Control**: Pair with `Watchy4Granny` in your phone's Bluetooth settings, then use **SW3 (Up)** for **Volume Up**, **SW4 (Down)** for **Volume Down**, **SW1 (Enter)** for **Play/Pause**, and **SW2 (Back)** to disconnect and return to the Watch Face.
      2. **BLE Digital Twin GATT Service (`19b10000-e8f2-537e-4f6c-d104768a1214`)**: Communicates with the Native Android Digital Twin app (`android_digital_twin`) or browser Web Bluetooth (`digital_twin.html`):
         * **`TIME` (`19b10001-...`)**: Syncs phone time & POSIX timezone to Watchy without requiring WiFi.
-        * **`LOCATION` (`19b10002-...`)**: Reads/updates saved weather coordinates (`lat,lon`), persisted in NVS.
-        * **`WEATHER` (`19b10003-...`)**: Pushes Open-Meteo weather payload: `tempC,feelsLikeC,wmoCode,humidity,windMs,pressure,elevation`.
-        * **`STATUS` (`19b10004-...`)**: Reads `batteryPct,batteryVoltage,steps,charging,screenFrameSeq,mode,bleWeatherReqSeq`.
+        * **`LOCATION` (`19b10002-...`)**: Reads/updates saved weather coordinates and locality name (`lat,lon[,locName]`), persisted in NVS.
+        * **`WEATHER` (`19b10003-...`)**: Pushes Open-Meteo weather payload: `tempC,feelsLikeC,wmoCode,humidity,windMs,pressure,elevation[,locName]`.
+        * **`STATUS` (`19b10004-...`)**: Reads `batteryPct,batteryVoltage,steps,charging,screenFrameSeq,mode,bleWeatherReqSeq,bleWeatherReqType`.
    * **`Watchy Connect`**: Starts the local WiFi SoftAP (`192.168.4.1`) for web-based setup and firmware updates.
 
 ---

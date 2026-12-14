@@ -44,6 +44,7 @@ data class WatchyTwinUiState(
     val weatherText: String = "--",
     val latitude: String = "",
     val longitude: String = "",
+    val locationName: String = "",
     val framebuffer: ByteArray = ByteArray(5000) { 0xFF.toByte() },
     val hasValidScreen: Boolean = false,
     val screenProgress: Float = 0f,
@@ -148,6 +149,8 @@ class WatchyBleManager(private val context: Context) {
     private var watchMode = "0"
     private var lastWeatherReqSeq = "0"
     private var lastSentVolumePct = -1
+    private var lastResolvedLat: Double = Double.NaN
+    private var lastResolvedLon: Double = Double.NaN
     private var volumeReceiverRegistered = false
     private var autoReconnectEnabled = true
     @Volatile
@@ -627,6 +630,7 @@ class WatchyBleManager(private val context: Context) {
         val seq = if (parts.size >= 5) parts[4] else _state.value.frameSeq
         val mode = if (parts.size >= 6) parts[5] else watchMode
         val reqSeq = if (parts.size >= 7) parts[6].trim() else "0"
+        val reqType = if (parts.size >= 8) parts[7].trim() else "1"
         watchMode = mode
         _state.value = _state.value.copy(
             batteryText = "$pct% (${volt}V)" + if (chg) " ⚡" else "",
@@ -637,8 +641,13 @@ class WatchyBleManager(private val context: Context) {
             lastWeatherReqSeq = "0"
         } else if (reqSeq != lastWeatherReqSeq) {
             lastWeatherReqSeq = reqSeq
-            log("Watchy requested weather (seq $reqSeq) via notify — fetching immediately...")
-            autoFetchAndPushWeatherUnlocked()
+            val updateLoc = (reqType == "2")
+            log(if (updateLoc) {
+                "Watchy SW4 requested location + weather update (seq $reqSeq) via notify..."
+            } else {
+                "Watchy requested weather (seq $reqSeq) via notify — fetching immediately..."
+            })
+            autoFetchAndPushWeatherUnlocked(updateLocation = updateLoc)
         }
     }
 
@@ -717,6 +726,7 @@ class WatchyBleManager(private val context: Context) {
                 val seq = if (parts.size >= 5) parts[4] else _state.value.frameSeq
                 val mode = if (parts.size >= 6) parts[5] else "0"
                 val reqSeq = if (parts.size >= 7) parts[6].trim() else "0"
+                val reqType = if (parts.size >= 8) parts[7].trim() else "1"
                 watchMode = mode
                 _state.value = _state.value.copy(
                     batteryText = "$pct% (${volt}V)" + if (chg) " ⚡" else "",
@@ -728,7 +738,7 @@ class WatchyBleManager(private val context: Context) {
                 } else if (reqSeq != lastWeatherReqSeq) {
                     lastWeatherReqSeq = reqSeq
                     weatherRequested = true
-                    autoFetchAndPushWeatherUnlocked()
+                    autoFetchAndPushWeatherUnlocked(updateLocation = (reqType == "2"))
                 }
             }
         }
@@ -739,12 +749,22 @@ class WatchyBleManager(private val context: Context) {
             if (parts.size >= 2) {
                 val lt = parts[0].trim().toDoubleOrNull()
                 val ln = parts[1].trim().toDoubleOrNull()
-                if (lt != null && ln != null && lt in -90.0..90.0 && ln in -180.0..180.0 && (lt != 0.0 || ln != 0.0) && lt != 720.0) {
+                val locName = if (parts.size >= 3) parts[2].trim() else ""
+                if (WeatherLocationHelper.isValidCoordinates(lt, ln)) {
                     if (_state.value.latitude.isEmpty() || _state.value.latitude == "720.000000" || _state.value.latitude == "0.000000") {
                         _state.value = _state.value.copy(
                             latitude = parts[0].trim(),
-                            longitude = parts[1].trim()
+                            longitude = parts[1].trim(),
+                            locationName = if (locName.isNotEmpty()) locName else _state.value.locationName
                         )
+                        if (locName.isNotEmpty()) {
+                            lastResolvedLat = lt!!
+                            lastResolvedLon = ln!!
+                        }
+                    } else if (_state.value.locationName.isEmpty() && locName.isNotEmpty()) {
+                        _state.value = _state.value.copy(locationName = locName)
+                        lastResolvedLat = lt!!
+                        lastResolvedLon = ln!!
                     }
                 }
             }
@@ -830,6 +850,7 @@ class WatchyBleManager(private val context: Context) {
                             val seq = parts[4]
                             val mode = if (parts.size >= 6) parts[5] else "0"
                             val reqSeq = if (parts.size >= 7) parts[6].trim() else "0"
+                            val reqType = if (parts.size >= 8) parts[7].trim() else "1"
                             watchMode = mode
                             val oldSeq = _state.value.frameSeq
                             _state.value = _state.value.copy(
@@ -843,7 +864,7 @@ class WatchyBleManager(private val context: Context) {
                             } else if (reqSeq != lastWeatherReqSeq) {
                                 lastWeatherReqSeq = reqSeq
                                 weatherRequested = true
-                                autoFetchAndPushWeatherUnlocked()
+                                autoFetchAndPushWeatherUnlocked(updateLocation = (reqType == "2"))
                             }
                             if (!weatherRequested && oldSeq.isNotEmpty() && seq != oldSeq) {
                                 if (isForeground) {
@@ -932,18 +953,28 @@ class WatchyBleManager(private val context: Context) {
         val timeStr = json.optString("time", "--").split(",").firstOrNull() ?: "--"
         val seq = json.optLong("frameSeq").toString()
         val reqSeq = json.optLong("weatherReqSeq").toString()
+        val reqType = json.optInt("weatherReqType", 1).toString()
+        val locName = json.optString("location", "").trim()
 
         _state.value = _state.value.copy(
             batteryText = "$pct% (${String.format(Locale.US, "%.2f", volt)}V)" + if (chg) " ⚡" else "",
             stepsText = steps.toString(),
             watchTime = timeStr,
-            frameSeq = seq
+            frameSeq = seq,
+            locationName = if (locName.isNotEmpty()) locName else _state.value.locationName
         )
 
-        if (reqSeq != "0" && reqSeq != lastWeatherReqSeq) {
+        if (reqSeq == "0") {
+            lastWeatherReqSeq = "0"
+        } else if (reqSeq != lastWeatherReqSeq) {
             lastWeatherReqSeq = reqSeq
-            log("Watchy requested weather via WiFi (seq: $reqSeq)! Auto-fetching...")
-            autoFetchAndPushWeatherUnlocked()
+            val updateLoc = (reqType == "2")
+            log(if (updateLoc) {
+                "Watchy SW4 requested location + weather via WiFi (seq: $reqSeq)..."
+            } else {
+                "Watchy requested weather via WiFi (seq: $reqSeq)! Auto-fetching..."
+            })
+            autoFetchAndPushWeatherUnlocked(updateLocation = updateLoc)
         }
     }
 
@@ -1143,20 +1174,75 @@ class WatchyBleManager(private val context: Context) {
         }
     }
 
-    fun updateCoordinatesInputs(lat: String, lon: String) {
-        _state.value = _state.value.copy(latitude = lat, longitude = lon)
+    fun updateCoordinatesInputs(lat: String, lon: String, locName: String? = null) {
+        val currentName = _state.value.locationName
+        val newName = if (locName != null) {
+            WeatherLocationHelper.sanitizeLocationNameForWatchy(locName)
+        } else {
+            currentName
+        }
+        _state.value = _state.value.copy(
+            latitude = lat,
+            longitude = lon,
+            locationName = newName
+        )
+        if (locName != null && locName.isNotBlank()) {
+            val lt = lat.toDoubleOrNull()
+            val ln = lon.toDoubleOrNull()
+            if (WeatherLocationHelper.isValidCoordinates(lt, ln)) {
+                lastResolvedLat = lt!!
+                lastResolvedLon = ln!!
+            }
+        }
     }
 
     fun saveLocationToWatchy() {
         val lat = _state.value.latitude.toDoubleOrNull()
         val lon = _state.value.longitude.toDoubleOrNull()
-        if (lat == null || lon == null) {
+        if (!WeatherLocationHelper.isValidCoordinates(lat, lon)) {
             log("Enter valid Latitude and Longitude first.")
             return
         }
-        scope.launch {
+        val finalLat = lat!!
+        val finalLon = lon!!
+        scope.launch(Dispatchers.IO) {
+            val coordsChanged = lastResolvedLat.isNaN() ||
+                kotlin.math.abs(finalLat - lastResolvedLat) > 0.002 ||
+                kotlin.math.abs(finalLon - lastResolvedLon) > 0.002
+            var locName = WeatherLocationHelper.sanitizeLocationNameForWatchy(_state.value.locationName)
+            if (locName.isEmpty() || coordsChanged) {
+                val resolved = WeatherLocationHelper.reverseGeocodeLocationName(context, finalLat, finalLon)
+                if (resolved.isNotEmpty()) {
+                    locName = resolved
+                    lastResolvedLat = finalLat
+                    lastResolvedLon = finalLon
+                    _state.value = _state.value.copy(locationName = locName)
+                }
+            }
+            val payload = if (locName.isNotEmpty()) {
+                String.format(Locale.US, "%.6f,%.6f,%s", finalLat, finalLon, locName)
+            } else {
+                String.format(Locale.US, "%.6f,%.6f", finalLat, finalLon)
+            }
+            if (_state.value.isWifiMode) {
+                try {
+                    val baseUrl = _state.value.wifiBaseUrl.ifEmpty { "http://192.168.4.1" }
+                    val conn = (URL("$baseUrl/api/location").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        doOutput = true
+                        connectTimeout = 3000
+                        outputStream.use { it.write(payload.toByteArray(StandardCharsets.UTF_8)) }
+                    }
+                    conn.responseCode
+                    log("Saved Location over WiFi: $payload")
+                    delay(200L)
+                    readScreenWifi()
+                } catch (e: Exception) {
+                    log("WiFi location save error: ${e.message}")
+                }
+                return@launch
+            }
             bleMutex.withLock {
-                val payload = String.format(Locale.US, "%.6f,%.6f", lat, lon)
                 writeCharString(charLoc, payload)
                 log("Saved Location to Watchy NVS: $payload")
                 delay(220L)
@@ -1237,11 +1323,27 @@ class WatchyBleManager(private val context: Context) {
         }
     }
 
-    fun fetchAndPushWeather(lat: Double, lon: Double, auto: Boolean = false) {
+    fun fetchAndPushWeather(lat: Double, lon: Double, auto: Boolean = false, forceResolveName: Boolean = false) {
         scope.launch(Dispatchers.IO) {
             try {
                 val recvTime = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
-                log("Fetching Open-Meteo weather on phone for $lat, $lon...")
+                val coordsChanged = lastResolvedLat.isNaN() ||
+                    kotlin.math.abs(lat - lastResolvedLat) > 0.002 ||
+                    kotlin.math.abs(lon - lastResolvedLon) > 0.002
+                var locName = WeatherLocationHelper.sanitizeLocationNameForWatchy(_state.value.locationName)
+                if (forceResolveName || locName.isEmpty() || coordsChanged) {
+                    val resolved = WeatherLocationHelper.reverseGeocodeLocationName(context, lat, lon)
+                    if (resolved.isNotEmpty()) {
+                        locName = resolved
+                        lastResolvedLat = lat
+                        lastResolvedLon = lon
+                    }
+                }
+                if (locName.isNotEmpty()) {
+                    WeatherLocationHelper.saveCachedPhoneLocation(context, lat, lon, locName)
+                }
+
+                log("Fetching Open-Meteo weather on phone for ${if (locName.isNotEmpty()) "$locName ($lat, $lon)" else "$lat, $lon"}...")
                 val urlStr = String.format(
                     Locale.US,
                     "https://api.open-meteo.com/v1/forecast?latitude=%.6f&longitude=%.6f&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,surface_pressure,wind_speed_10m&wind_speed_unit=ms",
@@ -1283,10 +1385,21 @@ class WatchyBleManager(private val context: Context) {
                     elevation = elev
                 )
 
-                val weatherPayload = "$tempC,$feelsC,$code,$hum,$windMs,$pres,$elev"
-                val locPayload = String.format(Locale.US, "%.6f,%.6f", lat, lon)
+                val weatherPayload = if (locName.isNotEmpty()) {
+                    "$tempC,$feelsC,$code,$hum,$windMs,$pres,$elev,$locName"
+                } else {
+                    "$tempC,$feelsC,$code,$hum,$windMs,$pres,$elev"
+                }
+                val locPayload = if (locName.isNotEmpty()) {
+                    String.format(Locale.US, "%.6f,%.6f,%s", lat, lon, locName)
+                } else {
+                    String.format(Locale.US, "%.6f,%.6f", lat, lon)
+                }
 
                 _state.value = _state.value.copy(
+                    latitude = String.format(Locale.US, "%.6f", lat),
+                    longitude = String.format(Locale.US, "%.6f", lon),
+                    locationName = if (locName.isNotEmpty()) locName else _state.value.locationName,
                     weatherRawString = rawJson,
                     weatherPayloadString = weatherPayload,
                     weatherParsedTemp = "$tempC°C",
@@ -1302,6 +1415,15 @@ class WatchyBleManager(private val context: Context) {
 
                 if (_state.value.isWifiMode) {
                     val baseUrl = _state.value.wifiBaseUrl.ifEmpty { "http://192.168.4.1" }
+                    try {
+                        val locConn = (URL("$baseUrl/api/location").openConnection() as HttpURLConnection).apply {
+                            requestMethod = "POST"
+                            doOutput = true
+                            connectTimeout = 3000
+                            outputStream.use { it.write(locPayload.toByteArray(StandardCharsets.UTF_8)) }
+                        }
+                        locConn.responseCode
+                    } catch (_: Exception) {}
                     val pConn = (URL("$baseUrl/api/weather").openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
                         doOutput = true
@@ -1339,25 +1461,52 @@ class WatchyBleManager(private val context: Context) {
         }
     }
 
-    private fun autoFetchAndPushWeatherUnlocked() {
-        var lat = _state.value.latitude.toDoubleOrNull()
-        var lon = _state.value.longitude.toDoubleOrNull()
-        if (lat == null || lon == null || lat !in -90.0..90.0 || lon !in -180.0..180.0 || (lat == 0.0 && lon == 0.0) || lat == 720.0) {
-            try {
-                val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-                val loc = lm?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                    ?: lm?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-                    ?: lm?.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER)
-                if (loc != null) {
-                    lat = loc.latitude
-                    lon = loc.longitude
+    private fun autoFetchAndPushWeatherUnlocked(updateLocation: Boolean = false) {
+        scope.launch(Dispatchers.IO) {
+            var lat: Double? = null
+            var lon: Double? = null
+
+            if (updateLocation) {
+                val live = WeatherLocationHelper.getCurrentPhoneLocation(context)
+                if (live != null) {
+                    lat = live.first
+                    lon = live.second
+                    log(String.format(Locale.US, "SW4: Fresh phone GPS fix %.6f, %.6f", lat, lon))
+                } else {
+                    val cached = WeatherLocationHelper.loadCachedPhoneLocation(context)
+                    if (cached != null) {
+                        lat = cached.lat
+                        lon = cached.lon
+                        log(String.format(Locale.US, "SW4: Using cached phone GPS %.6f, %.6f", lat, lon))
+                    }
                 }
-            } catch (_: Exception) {}
+            }
+
+            if (!WeatherLocationHelper.isValidCoordinates(lat, lon)) {
+                val uiLat = _state.value.latitude.toDoubleOrNull()
+                val uiLon = _state.value.longitude.toDoubleOrNull()
+                if (WeatherLocationHelper.isValidCoordinates(uiLat, uiLon)) {
+                    lat = uiLat
+                    lon = uiLon
+                }
+            }
+
+            if (!WeatherLocationHelper.isValidCoordinates(lat, lon)) {
+                val live = WeatherLocationHelper.getCurrentPhoneLocation(context)
+                if (live != null) {
+                    lat = live.first
+                    lon = live.second
+                }
+            }
+
+            val finalLat = if (WeatherLocationHelper.isValidCoordinates(lat, lon)) lat!! else 59.446008
+            val finalLon = if (WeatherLocationHelper.isValidCoordinates(lat, lon)) lon!! else 24.737912
+            fetchAndPushWeather(
+                lat = finalLat,
+                lon = finalLon,
+                auto = true,
+                forceResolveName = updateLocation || _state.value.locationName.isBlank()
+            )
         }
-        if (lat == null || lon == null || lat !in -90.0..90.0 || lon !in -180.0..180.0 || (lat == 0.0 && lon == 0.0) || lat == 720.0) {
-            lat = 59.446008
-            lon = 24.737912
-        }
-        fetchAndPushWeather(lat, lon, auto = true)
     }
 }

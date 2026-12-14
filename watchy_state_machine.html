@@ -140,7 +140,7 @@
         ShowButtonsState --&gt; WatchfaceState : Any Button (&gt;1s debounce) / 10s Timeout
         MedInfoState --&gt; WatchfaceState : SW2 (Back) / 20s Inactivity Timeout
         WeatherState --&gt; WatchfaceState : SW2 (Back) / 5s Post-Sync Hold / 20s Timeout
-        WeatherState --&gt; WeatherState : SW3 (Up - Request BLE Weather from Twin)
+        WeatherState --&gt; WeatherState : SW3 (Up - Refresh Weather) / SW4 (Down - Update Loc + Weather)
         BleRemoteState --&gt; WatchfaceState : SW2 (Back) / 20s Inactivity Timeout
         BleRemoteState --&gt; BleRemoteState : SW3 (Vol+) / SW4 (Vol-) / SW1 (Play-Pause)
         FindFoneState --&gt; WatchfaceState : SW2 (Back) / 20s Inactivity Timeout / Webhook Done
@@ -164,7 +164,7 @@
 <li><strong>MenuState</strong>: Delegates input to the built-in <code>WatchyGSR</code> menu system.</li>
 <li><strong>ShowButtonsState</strong>: Displays an overlay hint mapping SW1-SW4 physical buttons to their current logical functions. Times out after 10s.</li>
 <li><strong>MedInfoState</strong>: Displays emergency medical info (e.g., Name, ID, Allergies). Exits on SW2 or 20s inactivity timeout.</li>
-<li><strong>WeatherState</strong>: Displays a full-screen weather report (icon, temperature with feels-like, elevation, sky condition, humidity, wind, and pressure) fetched from Open-Meteo via BLE Digital Twin or WiFi.</li>
+<li><strong>WeatherState</strong>: Displays a full-screen weather report (icon, temperature with feels-like, sky condition, Lat/Lng, nearest village/town Location Name, humidity, wind, pressure, and age) fetched from Open-Meteo via BLE Digital Twin or WiFi; <code>SW3</code> refreshes weather and <code>SW4</code> updates location + weather from the Digital Twin.</li>
 <li><strong>BleRemoteState</strong>: Starts a <code>NimBLE</code> server (<code>Watchy4Granny</code>) providing BLE HID Consumer Control media keys (<code>SW3: Vol+</code>, <code>SW4: Vol-</code>, <code>SW1: Play/Pause</code>) and the BLE Digital Twin GATT Service (<code>19b10000-e8f2-537e-4f6c-d104768a1214</code>) for phone-assisted Time Sync, Weather Location Sync, Weather Push with Elevation, and Status telemetry.</li>
 <li><strong>FindFoneState</strong>: Connects to WiFi and triggers an IFTTT webhook to ping the user's phone.</li>
 <li><strong>SuspendState</strong>: A low-power lock screen triggered when the battery hits critical levels. Forces the UI to sleep to prevent accidental usage but can be temporarily awakened (via SW3) when plugged into a charger.</li>

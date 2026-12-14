@@ -58,7 +58,7 @@ class OverrideGSR : public WatchyGSR {
 
     void startBleHid();
     void stopBleHid();
-    void requestBleWeather();
+    void requestBleWeather(bool updateLocation = false);
     void syncMinuteRollover();
     void syncBleRemoteVolume();
     void syncWeatherDisplay();

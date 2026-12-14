@@ -29,9 +29,9 @@ The **Watchy4Granny Twin** Android app is a companion tool and real-time simulat
 | Characteristic | UUID | Properties | Purpose & Payload Format |
 | :--- | :--- | :--- | :--- |
 | **`TIME`** | `19b10001-...` | Read, Write | **Read**: `YYYY-MM-DD HH:MM:SS,utcEpoch`<br>**Write (Time Sync)**: `epochSec[,Timezone]`<br>**Write (Mode)**: `MODE:WATCH`, `MODE:BLE`, `MODE:OFF`<br>**Write (Volume)**: `VOL:0` .. `VOL:100` (phone media volume %)<br>**Write (Buttons)**: `BTN:1` .. `BTN:4`<br>**Write (Screen Transfer)**: `SCR:offset,len` or `SCR:END` |
-| **`LOCATION`** | `19b10002-...` | Read, Write | **Read / Write**: `lat,lon` (e.g., `44.4323,26.1063`), persisted to Watchy NVS. |
-| **`WEATHER`** | `19b10003-...` | Read, Write | **Read / Write**: `tempC,feelsC,wmoCode,humidity,windMs,pressure,elevation`<br>Example: `3,-2,1,78,4.2,1018,113` |
-| **`STATUS`** | `19b10004-...` | Read, Notify | **Read**: Returns comma-separated telemetry:<br>`pct,voltage,steps,charging,screenFrameSeq,mode,bleWeatherReqSeq` |
+| **`LOCATION`** | `19b10002-...` | Read, Write | **Read / Write**: `lat,lon[,locName]` (e.g., `59.446008,24.737912,Tallinn`), persisted to Watchy NVS. |
+| **`WEATHER`** | `19b10003-...` | Read, Write | **Read / Write**: `tempC,feelsC,wmoCode,humidity,windMs,pressure,elevation[,locName]`<br>Example: `3,-2,1,78,4.2,1018,113,Tallinn` |
+| **`STATUS`** | `19b10004-...` | Read, Notify | **Read**: Returns comma-separated telemetry:<br>`pct,voltage,steps,charging,screenFrameSeq,mode,bleWeatherReqSeq,bleWeatherReqType` |
 
 ### `STATUS` Telemetry Fields Breakdown
 
@@ -42,6 +42,7 @@ The **Watchy4Granny Twin** Android app is a companion tool and real-time simulat
 5. **`screenFrameSeq`** (Integer): Incremented on every Watchy e-paper refresh. When `seq != oldSeq`, the Twin automatically triggers a screen capture.
 6. **`mode`** (`0`, `1`, `2`): Current active screen state (`0` = Watchface, `1` = BLE Remote, `2` = Weather).
 7. **`bleWeatherReqSeq`** (Integer): Set to non-zero when Watchy requests a weather update (`WEATHER *`). Returns to `0` when sync is complete.
+8. **`bleWeatherReqType`** (`0`, `1`, `2`): Request type — `0` = none, `1` = `SW3` weather refresh at saved location, `2` = `SW4` update location (`Lat/Lng` + reverse-geocoded town/village name from phone GPS) and refresh weather.
 
 ---
 

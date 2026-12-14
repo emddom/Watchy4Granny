@@ -352,7 +352,7 @@
           <div class="stat-val" id="weatParsedWindHum" style="font-size:1rem;">--</div>
         </div>
         <div class="stat">
-          <div class="stat-label">Pressure / Elevation</div>
+          <div class="stat-label">Pressure / Location</div>
           <div class="stat-val" id="weatParsedPresElev" style="font-size:1rem;">--</div>
         </div>
       </div>
@@ -388,6 +388,7 @@
     let bleBusy = false;
     let lastFrameSeq = null;
     let lastWeatherReqSeq = "0";
+    let currentLocationName = "";
     let pollTimer = null;
     const framebuffer = new Uint8Array(5000);
     const dec = new TextDecoder();
@@ -492,10 +493,14 @@
       document.getElementById('valBatt').textContent = `${data.battery}% (${data.voltage}V)${data.charging ? ' ⚡' : ''}`;
       document.getElementById('valSteps').textContent = data.steps;
       if (data.frameSeq !== undefined) lastFrameSeq = data.frameSeq;
+      if (data.location) currentLocationName = data.location;
       if (data.weatherReqSeq && data.weatherReqSeq > 0 && String(data.weatherReqSeq) !== lastWeatherReqSeq) {
         lastWeatherReqSeq = String(data.weatherReqSeq);
-        log(`Watchy requested weather via WiFi! Auto-fetching...`);
-        setTimeout(fetchAndPushWeather, 100);
+        const updateLoc = Number(data.weatherReqType || 1) === 2;
+        log(updateLoc
+          ? `Watchy SW4 requested location + weather via WiFi! Auto-fetching...`
+          : `Watchy requested weather via WiFi! Auto-fetching...`);
+        setTimeout(() => fetchAndPushWeather(updateLoc), 100);
       }
     }
 
@@ -569,13 +574,16 @@
           await charStatus.startNotifications();
           charStatus.addEventListener('characteristicvaluechanged', (ev) => {
             const sStr = dec.decode(ev.target.value);
-            const [, , , , , , reqSeq] = sStr.split(',');
+            const [, , , , , , reqSeq, reqType] = sStr.split(',');
             if (reqSeq === '0') {
               lastWeatherReqSeq = '0';
             } else if (reqSeq && reqSeq !== lastWeatherReqSeq) {
               lastWeatherReqSeq = reqSeq;
-              log(`Watchy requested fresh weather (seq: ${reqSeq}) via notify! Auto-fetching...`);
-              setTimeout(fetchAndPushWeather, 50);
+              const updateLoc = (reqType && reqType.trim() === '2');
+              log(updateLoc
+                ? `Watchy SW4 requested location + weather (seq: ${reqSeq}) via notify! Auto-fetching...`
+                : `Watchy requested fresh weather (seq: ${reqSeq}) via notify! Auto-fetching...`);
+              setTimeout(() => fetchAndPushWeather(updateLoc), 50);
             }
           });
         } catch (_) {}
@@ -625,9 +633,12 @@
       }
 
       const lStr = dec.decode(await charLoc.readValue());
-      const [latStr, lonStr] = lStr.split(',');
+      const [latStr, lonStr, locNameStr] = lStr.split(',');
       const pLat = parseFloat(latStr);
       const pLon = parseFloat(lonStr);
+      if (locNameStr && locNameStr.trim()) {
+        currentLocationName = locNameStr.trim();
+      }
       if (!isNaN(pLat) && !isNaN(pLon) && pLat >= -90 && pLat <= 90 && pLon >= -180 && pLon <= 180 && (pLat !== 0 || pLon !== 0) && pLat !== 720) {
         if (!document.getElementById('inpLat').value || document.getElementById('inpLat').value === '720') {
           document.getElementById('inpLat').value = pLat.toFixed(6);
@@ -671,7 +682,7 @@
       await withBleLock(async () => {
         try {
           const sStr = dec.decode(await charStatus.readValue());
-          const [pct, volt, steps, chg, frameSeq, mode, reqSeq] = sStr.split(',');
+          const [pct, volt, steps, chg, frameSeq, mode, reqSeq, reqType] = sStr.split(',');
           document.getElementById('valBatt').textContent = `${pct}% (${volt}V)${chg === '1' ? ' ⚡' : ''}`;
           document.getElementById('valSteps').textContent = steps;
           let weatherRequested = false;
@@ -680,8 +691,11 @@
           } else if (reqSeq !== undefined && reqSeq !== lastWeatherReqSeq) {
             lastWeatherReqSeq = reqSeq;
             weatherRequested = true;
-            log(`Watchy requested fresh weather (seq: ${reqSeq})! Auto-fetching...`);
-            setTimeout(fetchAndPushWeather, 50);
+            const updateLoc = (reqType && reqType.trim() === '2');
+            log(updateLoc
+              ? `Watchy SW4 requested location + weather (seq: ${reqSeq})! Auto-fetching...`
+              : `Watchy requested fresh weather (seq: ${reqSeq})! Auto-fetching...`);
+            setTimeout(() => fetchAndPushWeather(updateLoc), 50);
           }
           if (!weatherRequested && frameSeq !== undefined && frameSeq !== lastFrameSeq) {
             lastFrameSeq = frameSeq;
@@ -813,34 +827,106 @@
         const place = data.results[0];
         document.getElementById('inpLat').value = place.latitude.toFixed(6);
         document.getElementById('inpLon').value = place.longitude.toFixed(6);
+        currentLocationName = sanitizeLocationNameForWatchy(place.name || q);
         log(`Found: ${place.name}, ${place.country || ''} (${place.latitude.toFixed(4)}, ${place.longitude.toFixed(4)})`);
       } catch (err) {
         log('City search error: ' + err.message);
       }
     }
 
-    function usePhoneGps() {
+    function sanitizeLocationNameForWatchy(raw) {
+      if (!raw) return '';
+      return String(raw)
+        .replace(/ø/g, 'o').replace(/Ø/g, 'O')
+        .replace(/ł/g, 'l').replace(/Ł/g, 'L')
+        .replace(/đ/g, 'd').replace(/Đ/g, 'D')
+        .replace(/ß/g, 'ss')
+        .replace(/æ/g, 'ae').replace(/Æ/g, 'AE')
+        .replace(/œ/g, 'oe').replace(/Œ/g, 'OE')
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .replace(/[,\"\\]/g, '')
+        .replace(/[^\x20-\x7E]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 32);
+    }
+
+    async function reverseGeocodeLocationName(lat, lon) {
+      try {
+        const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat.toFixed(6)}&lon=${lon.toFixed(6)}&zoom=14&addressdetails=1&accept-language=en`);
+        if (res.ok) {
+          const data = await res.json();
+          const a = data.address || {};
+          const raw = a.village || a.town || a.city || a.hamlet || a.municipality || a.suburb || a.neighbourhood || a.county || a.state || data.name || '';
+          const clean = sanitizeLocationNameForWatchy(raw);
+          if (clean) return clean;
+        }
+      } catch (_) {}
+      try {
+        const res = await fetch(`https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat.toFixed(6)}&longitude=${lon.toFixed(6)}&localityLanguage=en`);
+        if (res.ok) {
+          const data = await res.json();
+          const clean = sanitizeLocationNameForWatchy(data.locality || data.city || data.principalSubdivision || '');
+          if (clean) return clean;
+        }
+      } catch (_) {}
+      return '';
+    }
+
+    function getBrowserPositionAsync() {
+      return new Promise(resolve => {
+        if (!navigator.geolocation) { resolve(null); return; }
+        navigator.geolocation.getCurrentPosition(
+          pos => resolve({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
+          () => resolve(null),
+          { timeout: 5000, maximumAge: 60000 }
+        );
+      });
+    }
+
+    async function usePhoneGps() {
       if (!navigator.geolocation) {
         log('Geolocation not supported by browser.');
         return;
       }
-      navigator.geolocation.getCurrentPosition(pos => {
-        document.getElementById('inpLat').value = pos.coords.latitude.toFixed(6);
-        document.getElementById('inpLon').value = pos.coords.longitude.toFixed(6);
-        log(`Got GPS: ${pos.coords.latitude.toFixed(5)}, ${pos.coords.longitude.toFixed(5)}`);
-      }, err => log('GPS error: ' + err.message));
+      const pos = await getBrowserPositionAsync();
+      if (!pos) {
+        log('GPS error or permission denied.');
+        return;
+      }
+      document.getElementById('inpLat').value = pos.lat.toFixed(6);
+      document.getElementById('inpLon').value = pos.lon.toFixed(6);
+      const locName = await reverseGeocodeLocationName(pos.lat, pos.lon);
+      if (locName) currentLocationName = locName;
+      log(`Got GPS: ${locName ? locName + ' ' : ''}(${pos.lat.toFixed(5)}, ${pos.lon.toFixed(5)})`);
     }
 
-    async function writeLocation() {
+    async function writeLocation(locNameOverride = null) {
+      const lat = parseFloat(document.getElementById('inpLat').value);
+      const lon = parseFloat(document.getElementById('inpLon').value);
+      if (isNaN(lat) || isNaN(lon)) {
+        log('Enter valid Latitude and Longitude first.');
+        return;
+      }
+      let locName = locNameOverride !== null ? locNameOverride : currentLocationName;
+      if (!locName) {
+        locName = await reverseGeocodeLocationName(lat, lon);
+        if (locName) currentLocationName = locName;
+      }
+      const payload = locName
+        ? `${lat.toFixed(6)},${lon.toFixed(6)},${locName}`
+        : `${lat.toFixed(6)},${lon.toFixed(6)}`;
+      if (isWifiMode) {
+        try {
+          await fetch(`${wifiBaseUrl}/api/location`, { method: 'POST', body: payload });
+          log(`Updated Watchy Location over WiFi: ${payload}`);
+        } catch (err) {
+          log('WiFi location write error: ' + err.message);
+        }
+        return;
+      }
       await withBleLock(async () => {
         try {
-          const lat = parseFloat(document.getElementById('inpLat').value);
-          const lon = parseFloat(document.getElementById('inpLon').value);
-          if (isNaN(lat) || isNaN(lon)) {
-            log('Enter valid Latitude and Longitude first.');
-            return;
-          }
-          const payload = `${lat.toFixed(6)},${lon.toFixed(6)}`;
           await charLoc.writeValue(enc.encode(payload));
           log(`Updated Watchy Location (saved to NVS): ${payload}`);
           await new Promise(r => setTimeout(r, 200));
@@ -911,7 +997,7 @@
         document.getElementById('weatParsedTemp').textContent = `${tempC}°C (${feelsC}°C)`;
         document.getElementById('weatParsedCond').textContent = `${codeDesc} (Code ${code})`;
         document.getElementById('weatParsedWindHum').textContent = `${wind} m/s | ${hum}%`;
-        document.getElementById('weatParsedPresElev').textContent = `${pres} hPa | ${elev} m`;
+        document.getElementById('weatParsedPresElev').textContent = `${pres} hPa | ${currentLocationName || (elev + ' m')}`;
         const rawJsonEl = document.getElementById('weatRawJson');
         if (rawJsonEl && (!rawJsonEl.textContent || rawJsonEl.textContent === '--')) {
           const orderedCurrent = {
@@ -948,7 +1034,7 @@
         document.getElementById('weatParsedTemp').textContent = `${tempC}°C (${feelsC}°C)`;
         document.getElementById('weatParsedCond').textContent = `${codeDesc} (Code ${code})`;
         document.getElementById('weatParsedWindHum').textContent = `${wind} m/s | ${hum}%`;
-        document.getElementById('weatParsedPresElev').textContent = `${pres} hPa | ${elev} m`;
+        document.getElementById('weatParsedPresElev').textContent = `${pres} hPa | ${currentLocationName || (elev + ' m')}`;
         const rawJsonEl = document.getElementById('weatRawJson');
         if (rawJsonEl && (!rawJsonEl.textContent || rawJsonEl.textContent === '--')) {
           const orderedCurrent = {
@@ -966,7 +1052,16 @@
       }
     }
 
-    async function fetchAndPushWeather() {
+    async function fetchAndPushWeather(updateLocation = false) {
+      if (updateLocation) {
+        const pos = await getBrowserPositionAsync();
+        if (pos) {
+          document.getElementById('inpLat').value = pos.lat.toFixed(6);
+          document.getElementById('inpLon').value = pos.lon.toFixed(6);
+          currentLocationName = '';
+          log(`SW4: Updated browser GPS to ${pos.lat.toFixed(5)}, ${pos.lon.toFixed(5)}`);
+        }
+      }
       let lat = parseFloat(document.getElementById('inpLat').value);
       let lon = parseFloat(document.getElementById('inpLon').value);
       if (isNaN(lat) || isNaN(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180 || (lat === 0 && lon === 0) || lat === 720) {
@@ -976,15 +1071,20 @@
         document.getElementById('inpLon').value = lon.toFixed(6);
       }
 
+      if (updateLocation || !currentLocationName) {
+        const resolved = await reverseGeocodeLocationName(lat, lon);
+        if (resolved) currentLocationName = resolved;
+      }
+
       if (isWifiMode) {
         try {
-          log('Fetching live weather for WiFi push...');
+          log(`Fetching live weather for WiFi push (${currentLocationName || (lat + ',' + lon)})...`);
           const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,surface_pressure,wind_speed_10m&wind_speed_unit=ms`;
           const res = await fetch(url);
           const data = await res.json();
           const recvTime = formatTimestamp();
           const c = data.current;
-          const payload = [
+          const payloadParts = [
             Math.round(c.temperature_2m),
             Math.round(c.apparent_temperature),
             c.weather_code,
@@ -992,7 +1092,9 @@
             c.wind_speed_10m.toFixed(1),
             Math.round(c.surface_pressure),
             Math.round(data.elevation || 0)
-          ].join(',');
+          ];
+          if (currentLocationName) payloadParts.push(currentLocationName);
+          const payload = payloadParts.join(',');
 
           const codeDesc = getWeatherCodeDescription(c.weather_code);
           const elev = Math.round(data.elevation || 0);
@@ -1005,9 +1107,11 @@
             relative_humidity_2m: c.relative_humidity_2m,
             wind_speed_10m: c.wind_speed_10m,
             surface_pressure: c.surface_pressure,
-            elevation: elev
+            elevation: elev,
+            location: currentLocationName
           };
 
+          await writeLocation(currentLocationName);
           await fetch(`${wifiBaseUrl}/api/weather`, { method: 'POST', body: payload });
           const pushTime = formatTimestamp();
           updateWeatherDetailsUi({ rawJson: orderedCurrent, payload, c, elevation: data.elevation, recvTime, pushTime });
@@ -1021,16 +1125,16 @@
         return;
       }
 
-      await writeLocation();
+      await writeLocation(currentLocationName);
       await withBleLock(async () => {
         try {
-          log('Fetching live weather from Open-Meteo...');
+          log(`Fetching live weather from Open-Meteo (${currentLocationName || (lat + ',' + lon)})...`);
           const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,surface_pressure,wind_speed_10m&wind_speed_unit=ms`;
           const res = await fetch(url);
           const data = await res.json();
           const recvTime = formatTimestamp();
           const c = data.current;
-          const payload = [
+          const payloadParts = [
             Math.round(c.temperature_2m),
             Math.round(c.apparent_temperature),
             c.weather_code,
@@ -1038,7 +1142,9 @@
             c.wind_speed_10m.toFixed(1),
             Math.round(c.surface_pressure),
             Math.round(data.elevation || 0)
-          ].join(',');
+          ];
+          if (currentLocationName) payloadParts.push(currentLocationName);
+          const payload = payloadParts.join(',');
           const codeDesc = getWeatherCodeDescription(c.weather_code);
           const elev = Math.round(data.elevation || 0);
           const orderedCurrent = {
@@ -1050,7 +1156,8 @@
             relative_humidity_2m: c.relative_humidity_2m,
             wind_speed_10m: c.wind_speed_10m,
             surface_pressure: c.surface_pressure,
-            elevation: elev
+            elevation: elev,
+            location: currentLocationName
           };
 
           await charWeat.writeValue(enc.encode(payload));
