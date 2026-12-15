@@ -156,7 +156,7 @@ stateDiagram-v2
   * Condition icon + current temperature + feels-like in small font: e.g. `[icon] 3 C (-2 C)`.
   * Sky condition name (e.g. `Overcast`).
   * Coordinates: `Lat/Lng XX.XXX/YY.YYY` (3 decimal digits).
-  * Nearest village / town / station name: e.g. `Loc Tallinn` (persisted to NVS).
+  * Location & weather station name: `<locName>/<stationName>` (e.g. `Tallinn/Tallinn-Harku`, persisted to NVS).
   * Relative humidity, wind speed (m/s), barometric pressure, and time since update (`upd X min`).
   * Manual weather refresh with `SW3`; update GPS location (`Lat/Lng` + Location Name) and refresh weather via Digital Twin with `SW4`; exits on `SW2` or 20s timeout.
 * **BleRemoteState**: Triggered via `SW4` direct shortcut or `Menu -> Utilities -> BLE Remote`. Starts `NimBLE` server (`Watchy4Granny`) exposing both:

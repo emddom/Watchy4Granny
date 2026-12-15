@@ -827,14 +827,15 @@
         const place = data.results[0];
         document.getElementById('inpLat').value = place.latitude.toFixed(6);
         document.getElementById('inpLon').value = place.longitude.toFixed(6);
-        currentLocationName = sanitizeLocationNameForWatchy(place.name || q);
-        log(`Found: ${place.name}, ${place.country || ''} (${place.latitude.toFixed(4)}, ${place.longitude.toFixed(4)})`);
+        const combined = await resolveLocationAndStation(place.latitude, place.longitude, place.name || q);
+        currentLocationName = combined || sanitizeLocationNameForWatchy(place.name || q);
+        log(`Found: ${currentLocationName}, ${place.country || ''} (${place.latitude.toFixed(4)}, ${place.longitude.toFixed(4)})`);
       } catch (err) {
         log('City search error: ' + err.message);
       }
     }
 
-    function sanitizeLocationNameForWatchy(raw) {
+    function sanitizeLocationNameForWatchy(raw, maxLen = 44) {
       if (!raw) return '';
       return String(raw)
         .replace(/ø/g, 'o').replace(/Ø/g, 'O')
@@ -847,8 +848,22 @@
         .replace(/[,\"\\]/g, '')
         .replace(/[^\x20-\x7E]/g, '')
         .replace(/\s+/g, ' ')
+        .replace(/\s*\/\s*/g, '/')
         .trim()
-        .slice(0, 32);
+        .slice(0, maxLen);
+    }
+
+    function sanitizeSegment(raw, maxLen = 22) {
+      return sanitizeLocationNameForWatchy(String(raw || '').replace(/\//g, '-'), maxLen)
+        .replace(/\//g, '-')
+        .trim();
+    }
+
+    function distanceSqKm(lat1, lon1, lat2, lon2) {
+      const dLat = (lat2 - lat1) * 111.0;
+      const cosLat = Math.cos(((lat1 + lat2) / 2.0) * Math.PI / 180.0);
+      const dLon = (lon2 - lon1) * 111.0 * cosLat;
+      return dLat * dLat + dLon * dLon;
     }
 
     async function reverseGeocodeLocationName(lat, lon) {
@@ -858,7 +873,7 @@
           const data = await res.json();
           const a = data.address || {};
           const raw = a.village || a.town || a.city || a.hamlet || a.municipality || a.suburb || a.neighbourhood || a.county || a.state || data.name || '';
-          const clean = sanitizeLocationNameForWatchy(raw);
+          const clean = sanitizeSegment(raw);
           if (clean) return clean;
         }
       } catch (_) {}
@@ -866,11 +881,55 @@
         const res = await fetch(`https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat.toFixed(6)}&longitude=${lon.toFixed(6)}&localityLanguage=en`);
         if (res.ok) {
           const data = await res.json();
-          const clean = sanitizeLocationNameForWatchy(data.locality || data.city || data.principalSubdivision || '');
+          const clean = sanitizeSegment(data.locality || data.city || data.principalSubdivision || '');
           if (clean) return clean;
         }
       } catch (_) {}
       return '';
+    }
+
+    async function resolveNearestWeatherStationName(lat, lon) {
+      const boxes = [[0.8, 1.2], [2.0, 3.0]];
+      for (const [dLat, dLon] of boxes) {
+        try {
+          const minLat = Math.max(-90, lat - dLat).toFixed(4);
+          const maxLat = Math.min(90, lat + dLat).toFixed(4);
+          const minLon = Math.max(-180, lon - dLon).toFixed(4);
+          const maxLon = Math.min(180, lon + dLon).toFixed(4);
+          const res = await fetch(`https://aviationweather.gov/api/data/metar?bbox=${minLat},${minLon},${maxLat},${maxLon}&format=json`);
+          if (res.ok) {
+            const arr = await res.json();
+            if (Array.isArray(arr) && arr.length > 0) {
+              let bestName = '';
+              let bestDist = Infinity;
+              for (const st of arr) {
+                if (typeof st.lat !== 'number' || typeof st.lon !== 'number') continue;
+                const d = distanceSqKm(lat, lon, st.lat, st.lon);
+                if (d < bestDist) {
+                  const nm = (st.name || '').split(',')[0].trim() || (st.icaoId || '').trim();
+                  if (nm) {
+                    bestDist = d;
+                    bestName = nm;
+                  }
+                }
+              }
+              const clean = sanitizeSegment(bestName);
+              if (clean) return clean;
+            }
+          }
+        } catch (_) {}
+      }
+      return '';
+    }
+
+    async function resolveLocationAndStation(lat, lon, preferredLocName = '') {
+      const cleanPref = sanitizeSegment(String(preferredLocName || '').split('/')[0]);
+      const [loc, sta] = await Promise.all([
+        cleanPref ? Promise.resolve(cleanPref) : reverseGeocodeLocationName(lat, lon),
+        resolveNearestWeatherStationName(lat, lon)
+      ]);
+      if (loc && sta) return `${loc}/${sta}`;
+      return loc || sta || '';
     }
 
     function getBrowserPositionAsync() {
@@ -896,7 +955,7 @@
       }
       document.getElementById('inpLat').value = pos.lat.toFixed(6);
       document.getElementById('inpLon').value = pos.lon.toFixed(6);
-      const locName = await reverseGeocodeLocationName(pos.lat, pos.lon);
+      const locName = await resolveLocationAndStation(pos.lat, pos.lon);
       if (locName) currentLocationName = locName;
       log(`Got GPS: ${locName ? locName + ' ' : ''}(${pos.lat.toFixed(5)}, ${pos.lon.toFixed(5)})`);
     }
@@ -909,8 +968,8 @@
         return;
       }
       let locName = locNameOverride !== null ? locNameOverride : currentLocationName;
-      if (!locName) {
-        locName = await reverseGeocodeLocationName(lat, lon);
+      if (!locName || !locName.includes('/')) {
+        locName = await resolveLocationAndStation(lat, lon, locName);
         if (locName) currentLocationName = locName;
       }
       const payload = locName
@@ -1071,8 +1130,8 @@
         document.getElementById('inpLon').value = lon.toFixed(6);
       }
 
-      if (updateLocation || !currentLocationName) {
-        const resolved = await reverseGeocodeLocationName(lat, lon);
+      if (updateLocation || !currentLocationName || !currentLocationName.includes('/')) {
+        const resolved = await resolveLocationAndStation(lat, lon, updateLocation ? '' : currentLocationName);
         if (resolved) currentLocationName = resolved;
       }
 

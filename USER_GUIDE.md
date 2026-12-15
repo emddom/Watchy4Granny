@@ -62,7 +62,7 @@ To prevent accidental button presses while wearing the watch, all assistive feat
      * **Condition Icon & Temperature**: Weather condition icon displayed before the temperature, with "feels like" in small font right next to it: e.g. `[icon] 3 C (-2 C)`.
      * **Sky Condition**: Human-readable condition name (e.g. `Overcast`, `Moderate drizzle`).
      * **Coordinates**: Displays local coordinates `Lat/Lng` (to 3 decimal digits): e.g. `Lat/Lng 59.446/24.738`.
-     * **Location Name**: Displays the weather station / nearest village or town name resolved by the Digital Twin: e.g. `Loc Tallinn`.
+     * **Location & Station**: Displays `<locName>/<stationName>` (nearest village/town and nearest weather station, with no `"Loc"` prefix or spaces around `/`; repeated leading location prefixes are shortened with `...`, e.g. `Tallinn/...-Harku`).
      * **Details**: Relative humidity, wind speed in m/s (or mph), barometric pressure in hPa, and time since last update (`upd X min`).
      * **Sync**: Press **SW3 (Up)** to refresh weather for the current saved location, **SW4 (Down)** to update both the location (`Lat/Lng` + Location Name from phone GPS) and weather via the Digital Twin, or **SW2 (Back)** to return to the Watch Face.
    * **`BLE Remote`**: Starts Bluetooth Low Energy (BLE) advertising as **`Watchy4Granny`** with both:

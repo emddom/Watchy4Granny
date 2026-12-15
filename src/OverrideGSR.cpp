@@ -56,7 +56,7 @@ static unsigned long weatherCompleteTime = 0;
 static unsigned long bleKeepAliveUntil = 0;
 static uint32_t screenFrameSeq = 1;
 RTC_DATA_ATTR uint32_t bleWeatherReqSeq = 0;
-RTC_DATA_ATTR char weatherLocationName[40] = "";
+RTC_DATA_ATTR char weatherLocationName[48] = "";
 static volatile uint32_t weatherDataVersion = 0;
 static uint32_t lastDrawnWeatherVersion = 0;
 static unsigned long bleStartTime = 0;
@@ -136,6 +136,30 @@ static String extractFieldAfterNthComma(const String& s, int n) {
     return s.substring(pos + 1);
 }
 
+static String formatWeatherDisplayLocation(const String& rawLoc) {
+    int slashIdx = rawLoc.indexOf('/');
+    if (slashIdx <= 0 || slashIdx >= (int)rawLoc.length() - 1) {
+        return rawLoc;
+    }
+    String locPart = rawLoc.substring(0, slashIdx);
+    String staPart = rawLoc.substring(slashIdx + 1);
+    String locLower = locPart;
+    String staLower = staPart;
+    locLower.toLowerCase();
+    staLower.toLowerCase();
+    if (staLower.startsWith(locLower)) {
+        size_t locLen = locPart.length();
+        if (staPart.length() == locLen) {
+            return locPart + "/...";
+        }
+        char nextCh = staPart[locLen];
+        if (nextCh == '-' || nextCh == ' ' || nextCh == '_' || nextCh == '.' || nextCh == ',') {
+            return locPart + "/..." + staPart.substring(locLen);
+        }
+    }
+    return rawLoc;
+}
+
 static String formatTwinLocation() {
     if (!uiSM.watchy) return "59.446008,24.737912";
     double lat = uiSM.watchy->getWeatherLatitude(true);
@@ -146,7 +170,7 @@ static String formatTwinLocation() {
         lat = 59.446008;
         lon = 24.737912;
     }
-    char buf[88];
+    char buf[96];
     if (weatherLocationName[0] != '\0') {
         snprintf(buf, sizeof(buf), "%.6f,%.6f,%s", lat, lon, weatherLocationName);
     } else {
@@ -758,44 +782,31 @@ void OverrideGSR::drawWatchFace() {
             }
             display.print(coordStr);
 
-            // Nearest town / village / station name (replaces Elevation)
+            // Location name / Weather station name (e.g. "Tallinn/...-Harku")
             display.setCursor(5, 98);
-            String locLine = "Loc --";
+            bool locSyncing = (bleWeatherPending && bleWeatherReqType == 2);
+            String locLine = locSyncing ? "-- *" : "--";
             if (weatherLocationName[0] != '\0') {
-                String rawLoc = String(weatherLocationName);
-                String prefixed = "Loc " + rawLoc;
-                if (bleWeatherPending && bleWeatherReqType == 2) {
-                    prefixed += " *";
-                }
+                String rawLoc = formatWeatherDisplayLocation(String(weatherLocationName));
+                String plain = locSyncing ? (rawLoc + " *") : rawLoc;
                 int16_t lx1, ly1;
                 uint16_t lw, lh;
-                display.getTextBounds(prefixed, 0, 0, &lx1, &ly1, &lw, &lh);
-                if (lw <= 190) {
-                    locLine = prefixed;
+                display.getTextBounds(plain, 0, 0, &lx1, &ly1, &lw, &lh);
+                if (lw <= 193) {
+                    locLine = plain;
                 } else {
-                    String plain = rawLoc;
-                    if (bleWeatherPending && bleWeatherReqType == 2) {
-                        plain += " *";
-                    }
-                    display.getTextBounds(plain, 0, 0, &lx1, &ly1, &lw, &lh);
-                    if (lw <= 190) {
-                        locLine = plain;
-                    } else {
-                        String trimmed = rawLoc;
-                        String suffix = (bleWeatherPending && bleWeatherReqType == 2) ? ".. *" : "..";
-                        while (trimmed.length() > 1) {
-                            trimmed.remove(trimmed.length() - 1);
-                            String candidate = trimmed + suffix;
-                            display.getTextBounds(candidate, 0, 0, &lx1, &ly1, &lw, &lh);
-                            if (lw <= 190) {
-                                locLine = candidate;
-                                break;
-                            }
+                    String trimmed = rawLoc;
+                    String suffix = locSyncing ? ".. *" : "..";
+                    while (trimmed.length() > 1) {
+                        trimmed.remove(trimmed.length() - 1);
+                        String candidate = trimmed + suffix;
+                        display.getTextBounds(candidate, 0, 0, &lx1, &ly1, &lw, &lh);
+                        if (lw <= 193) {
+                            locLine = candidate;
+                            break;
                         }
                     }
                 }
-            } else if (bleWeatherPending && bleWeatherReqType == 2) {
-                locLine = "Loc -- *";
             }
             display.print(locLine);
 

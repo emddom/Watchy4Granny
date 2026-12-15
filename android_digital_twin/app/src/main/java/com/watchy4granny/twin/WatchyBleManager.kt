@@ -1210,8 +1210,9 @@ class WatchyBleManager(private val context: Context) {
                 kotlin.math.abs(finalLat - lastResolvedLat) > 0.002 ||
                 kotlin.math.abs(finalLon - lastResolvedLon) > 0.002
             var locName = WeatherLocationHelper.sanitizeLocationNameForWatchy(_state.value.locationName)
-            if (locName.isEmpty() || coordsChanged) {
-                val resolved = WeatherLocationHelper.reverseGeocodeLocationName(context, finalLat, finalLon)
+            if (locName.isEmpty() || coordsChanged || !locName.contains("/")) {
+                val preferred = if (coordsChanged) "" else locName
+                val resolved = WeatherLocationHelper.resolveLocationAndStation(context, finalLat, finalLon, preferred)
                 if (resolved.isNotEmpty()) {
                     locName = resolved
                     lastResolvedLat = finalLat
@@ -1331,8 +1332,9 @@ class WatchyBleManager(private val context: Context) {
                     kotlin.math.abs(lat - lastResolvedLat) > 0.002 ||
                     kotlin.math.abs(lon - lastResolvedLon) > 0.002
                 var locName = WeatherLocationHelper.sanitizeLocationNameForWatchy(_state.value.locationName)
-                if (forceResolveName || locName.isEmpty() || coordsChanged) {
-                    val resolved = WeatherLocationHelper.reverseGeocodeLocationName(context, lat, lon)
+                if (forceResolveName || locName.isEmpty() || coordsChanged || !locName.contains("/")) {
+                    val preferred = if (forceResolveName || coordsChanged) "" else locName
+                    val resolved = WeatherLocationHelper.resolveLocationAndStation(context, lat, lon, preferred)
                     if (resolved.isNotEmpty()) {
                         locName = resolved
                         lastResolvedLat = lat
@@ -1505,7 +1507,7 @@ class WatchyBleManager(private val context: Context) {
                 lat = finalLat,
                 lon = finalLon,
                 auto = true,
-                forceResolveName = updateLocation || _state.value.locationName.isBlank()
+                forceResolveName = updateLocation || _state.value.locationName.isBlank() || !_state.value.locationName.contains("/")
             )
         }
     }

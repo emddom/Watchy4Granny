@@ -613,11 +613,13 @@ class WatchyCompanionService : Service() {
             val finalLat = lat ?: 59.446008
             val finalLon = lon ?: 24.737912
 
-            if (updateLocation || locName.isBlank()) {
-                locName = WeatherLocationHelper.reverseGeocodeLocationName(
+            if (updateLocation || locName.isBlank() || !locName.contains("/")) {
+                val preferred = if (updateLocation) "" else locName
+                locName = WeatherLocationHelper.resolveLocationAndStation(
                     this@WatchyCompanionService,
                     finalLat,
-                    finalLon
+                    finalLon,
+                    preferredLocName = preferred
                 )
             }
             if (locName.isNotBlank()) {

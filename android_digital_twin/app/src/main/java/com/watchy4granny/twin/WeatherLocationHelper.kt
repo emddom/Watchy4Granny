@@ -7,16 +7,23 @@ import android.location.Location
 import android.location.LocationManager
 import android.os.Build
 import android.os.CancellationSignal
+import android.util.Xml
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
+import org.xmlpull.v1.XmlPullParser
+import java.io.StringReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.Normalizer
 import java.util.Locale
 import kotlin.coroutines.resume
+import kotlin.math.cos
 
 data class CachedPhoneLocation(
     val lat: Double,
@@ -40,9 +47,9 @@ object WeatherLocationHelper {
 
     /**
      * Transliterates accented Unicode characters to plain 7-bit ASCII (0x20..0x7E)
-     * so Watchy's Adafruit GFX font (aAntiCorona10pt7b) renders town/village names cleanly.
+     * so Watchy's Adafruit GFX font (aAntiCorona10pt7b) renders names cleanly.
      */
-    fun sanitizeLocationNameForWatchy(raw: String): String {
+    fun sanitizeLocationNameForWatchy(raw: String, maxLen: Int = 44): String {
         if (raw.isBlank()) return ""
         val preReplaced = raw
             .replace("ø", "o").replace("Ø", "O")
@@ -65,10 +72,29 @@ object WeatherLocationHelper {
                     prevSpace = false
                 }
                 sb.append(ch)
-                if (sb.length >= 32) break
+                if (sb.length >= maxLen) break
             }
         }
-        return sb.toString().trim()
+        return sb.toString()
+            .replace(Regex("\\s*/\\s*"), "/")
+            .trim()
+    }
+
+    private fun sanitizeSegment(raw: String, maxLen: Int = 22): String {
+        return sanitizeLocationNameForWatchy(raw.replace("/", "-"), maxLen)
+            .replace("/", "-")
+            .trim()
+    }
+
+    fun formatLocationAndStation(locName: String, stationName: String): String {
+        val loc = sanitizeSegment(locName, 22)
+        val sta = sanitizeSegment(stationName, 22)
+        return when {
+            loc.isNotEmpty() && sta.isNotEmpty() -> "$loc/$sta"
+            loc.isNotEmpty() -> loc
+            sta.isNotEmpty() -> sta
+            else -> ""
+        }
     }
 
     fun saveCachedPhoneLocation(context: Context, lat: Double, lon: Double, name: String = "") {
@@ -181,6 +207,13 @@ object WeatherLocationHelper {
         return null
     }
 
+    private fun distanceSqKm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        val dLat = (lat2 - lat1) * 111.0
+        val cosLat = cos(Math.toRadians((lat1 + lat2) / 2.0))
+        val dLon = (lon2 - lon1) * 111.0 * cosLat
+        return dLat * dLat + dLon * dLon
+    }
+
     /**
      * Resolves the nearest village / town / city name for the given coordinates.
      * Priority: OpenStreetMap Nominatim -> BigDataCloud -> Android Geocoder.
@@ -221,7 +254,7 @@ object WeatherLocationHelper {
                     } else {
                         json.optString("name", "").trim()
                     }
-                    val clean = sanitizeLocationNameForWatchy(candidate)
+                    val clean = sanitizeSegment(candidate)
                     if (clean.isNotEmpty()) return@withContext clean
                 }
             } catch (_: Exception) {}
@@ -244,7 +277,7 @@ object WeatherLocationHelper {
                         .firstNotNullOfOrNull { key ->
                             json.optString(key, "").trim().takeIf { it.isNotEmpty() }
                         } ?: ""
-                    val clean = sanitizeLocationNameForWatchy(candidate)
+                    val clean = sanitizeSegment(candidate)
                     if (clean.isNotEmpty()) return@withContext clean
                 }
             } catch (_: Exception) {}
@@ -263,7 +296,7 @@ object WeatherLocationHelper {
                             first.subAdminArea,
                             first.adminArea
                         ).firstOrNull { !it.isNullOrBlank() } ?: ""
-                        val clean = sanitizeLocationNameForWatchy(candidate)
+                        val clean = sanitizeSegment(candidate)
                         if (clean.isNotEmpty()) return@withContext clean
                     }
                 }
@@ -271,4 +304,155 @@ object WeatherLocationHelper {
 
             ""
         }
+
+    /**
+     * Resolves the nearest physical weather observation station name for the given coordinates.
+     * - Inside Estonia: official Ilmateenistus meteorological stations (observations.php).
+     * - Worldwide / fallback: AviationWeather.gov live METAR observation stations.
+     */
+    suspend fun resolveNearestWeatherStationName(lat: Double, lon: Double): String =
+        withContext(Dispatchers.IO) {
+            // 1. Estonia: Official Riigi Ilmateenistus meteorological stations
+            if (lat in 57.4..59.9 && lon in 21.6..28.3) {
+                try {
+                    val conn = (URL("https://www.ilmateenistus.ee/ilma_andmed/xml/observations.php")
+                        .openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 5000
+                        readTimeout = 5000
+                        setRequestProperty("User-Agent", "Watchy4GrannyTwin/1.0")
+                    }
+                    if (conn.responseCode == 200) {
+                        val xml = conn.inputStream.bufferedReader().use { it.readText() }
+                        val parser = Xml.newPullParser()
+                        parser.setInput(StringReader(xml))
+                        var event = parser.eventType
+                        var inStation = false
+                        var currentTag = ""
+                        var sName = ""
+                        var sLatStr = ""
+                        var sLonStr = ""
+                        var sTempStr = ""
+
+                        var bestName = ""
+                        var bestDistSq = Double.MAX_VALUE
+
+                        while (event != XmlPullParser.END_DOCUMENT) {
+                            when (event) {
+                                XmlPullParser.START_TAG -> {
+                                    currentTag = parser.name ?: ""
+                                    if (currentTag == "station") {
+                                        inStation = true
+                                        sName = ""
+                                        sLatStr = ""
+                                        sLonStr = ""
+                                        sTempStr = ""
+                                    }
+                                }
+                                XmlPullParser.TEXT -> {
+                                    if (inStation) {
+                                        val txt = parser.text ?: ""
+                                        when (currentTag) {
+                                            "name" -> sName += txt
+                                            "latitude" -> sLatStr += txt
+                                            "longitude" -> sLonStr += txt
+                                            "airtemperature" -> sTempStr += txt
+                                        }
+                                    }
+                                }
+                                XmlPullParser.END_TAG -> {
+                                    if (parser.name == "station" && inStation) {
+                                        inStation = false
+                                        val sLat = sLatStr.trim().toDoubleOrNull()
+                                        val sLon = sLonStr.trim().toDoubleOrNull()
+                                        val cleanName = sName.trim()
+                                        if (cleanName.isNotEmpty() && sTempStr.trim().isNotEmpty() && sLat != null && sLon != null) {
+                                            val dSq = distanceSqKm(lat, lon, sLat, sLon)
+                                            if (dSq < bestDistSq && dSq <= 10000.0) {
+                                                bestDistSq = dSq
+                                                bestName = cleanName
+                                            }
+                                        }
+                                    }
+                                    currentTag = ""
+                                }
+                            }
+                            event = parser.next()
+                        }
+                        val sanitized = sanitizeSegment(bestName)
+                        if (sanitized.isNotEmpty()) return@withContext sanitized
+                    }
+                } catch (_: Exception) {}
+            }
+
+            // 2. Global: AviationWeather.gov METAR observation stations
+            val bboxes = listOf(Pair(0.8, 1.2), Pair(2.0, 3.0))
+            for ((dLat, dLon) in bboxes) {
+                try {
+                    val minLat = (lat - dLat).coerceAtLeast(-90.0)
+                    val maxLat = (lat + dLat).coerceAtMost(90.0)
+                    val minLon = (lon - dLon).coerceAtLeast(-180.0)
+                    val maxLon = (lon + dLon).coerceAtMost(180.0)
+                    val urlStr = String.format(
+                        Locale.US,
+                        "https://aviationweather.gov/api/data/metar?bbox=%.4f,%.4f,%.4f,%.4f&format=json",
+                        minLat, minLon, maxLat, maxLon
+                    )
+                    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 5000
+                        readTimeout = 5000
+                        setRequestProperty("User-Agent", "Watchy4GrannyTwin/1.0")
+                        setRequestProperty("Accept", "application/json")
+                    }
+                    if (conn.responseCode == 200) {
+                        val body = conn.inputStream.bufferedReader().use { it.readText() }.trim()
+                        if (body.startsWith("[")) {
+                            val arr = JSONArray(body)
+                            var bestName = ""
+                            var bestDistSq = Double.MAX_VALUE
+                            for (i in 0 until arr.length()) {
+                                val obj = arr.optJSONObject(i) ?: continue
+                                val sLat = obj.optDouble("lat", Double.NaN)
+                                val sLon = obj.optDouble("lon", Double.NaN)
+                                if (sLat.isNaN() || sLon.isNaN()) continue
+                                val dSq = distanceSqKm(lat, lon, sLat, sLon)
+                                if (dSq < bestDistSq) {
+                                    val rawName = obj.optString("name", "").substringBefore(",").trim()
+                                    val icao = obj.optString("icaoId", "").trim()
+                                    val chosen = rawName.ifEmpty { icao }
+                                    if (chosen.isNotEmpty()) {
+                                        bestDistSq = dSq
+                                        bestName = chosen
+                                    }
+                                }
+                            }
+                            val sanitized = sanitizeSegment(bestName)
+                            if (sanitized.isNotEmpty()) return@withContext sanitized
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+
+            ""
+        }
+
+    /**
+     * Resolves both the nearest village/town name and the nearest weather station name in parallel,
+     * returning "<locName>/<stationName>" (without spaces around "/").
+     */
+    suspend fun resolveLocationAndStation(
+        context: Context,
+        lat: Double,
+        lon: Double,
+        preferredLocName: String = ""
+    ): String = coroutineScope {
+        val cleanPreferred = sanitizeSegment(preferredLocName.substringBefore("/"), 22)
+        val locDeferred = async(Dispatchers.IO) {
+            if (cleanPreferred.isNotEmpty()) cleanPreferred
+            else reverseGeocodeLocationName(context, lat, lon)
+        }
+        val stationDeferred = async(Dispatchers.IO) {
+            resolveNearestWeatherStationName(lat, lon)
+        }
+        formatLocationAndStation(locDeferred.await(), stationDeferred.await())
+    }
 }

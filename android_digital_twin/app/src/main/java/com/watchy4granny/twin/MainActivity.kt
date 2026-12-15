@@ -466,7 +466,7 @@ fun WatchyDigitalTwinApp(bleManager: WatchyBleManager) {
                         onClick = {
                             if (cityQuery.isNotBlank()) {
                                 scope.launch {
-                                    searchCityOpenMeteo(cityQuery.trim(), bleManager)
+                                    searchCityOpenMeteo(context, cityQuery.trim(), bleManager)
                                 }
                             }
                         },
@@ -517,7 +517,7 @@ fun WatchyDigitalTwinApp(bleManager: WatchyBleManager) {
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Location Name:", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                        Text("Location / Station:", color = Color(0xFF94A3B8), fontSize = 11.sp)
                         Text(
                             text = state.locationName,
                             color = Color(0xFF38BDF8),
@@ -1026,7 +1026,7 @@ suspend fun readPhoneGps(context: Context, bleManager: WatchyBleManager) {
             if (fix != null) {
                 val lat = String.format(Locale.US, "%.6f", fix.first)
                 val lon = String.format(Locale.US, "%.6f", fix.second)
-                val locName = WeatherLocationHelper.reverseGeocodeLocationName(context, fix.first, fix.second)
+                val locName = WeatherLocationHelper.resolveLocationAndStation(context, fix.first, fix.second)
                 if (locName.isNotEmpty()) {
                     WeatherLocationHelper.saveCachedPhoneLocation(context, fix.first, fix.second, locName)
                 }
@@ -1041,7 +1041,7 @@ suspend fun readPhoneGps(context: Context, bleManager: WatchyBleManager) {
     }
 }
 
-suspend fun searchCityOpenMeteo(query: String, bleManager: WatchyBleManager) {
+suspend fun searchCityOpenMeteo(context: Context, query: String, bleManager: WatchyBleManager) {
     withContext(Dispatchers.IO) {
         try {
             bleManager.log("Searching city \"$query\"...")
@@ -1061,10 +1061,13 @@ suspend fun searchCityOpenMeteo(query: String, bleManager: WatchyBleManager) {
             val first = results.getJSONObject(0)
             val name = first.optString("name", query)
             val country = first.optString("country", "")
-            val lat = String.format(Locale.US, "%.6f", first.getDouble("latitude"))
-            val lon = String.format(Locale.US, "%.6f", first.getDouble("longitude"))
-            bleManager.updateCoordinatesInputs(lat, lon, name)
-            bleManager.log("Found: $name, $country ($lat, $lon)")
+            val latVal = first.getDouble("latitude")
+            val lonVal = first.getDouble("longitude")
+            val lat = String.format(Locale.US, "%.6f", latVal)
+            val lon = String.format(Locale.US, "%.6f", lonVal)
+            val combined = WeatherLocationHelper.resolveLocationAndStation(context, latVal, lonVal, preferredLocName = name)
+            bleManager.updateCoordinatesInputs(lat, lon, combined.ifEmpty { name })
+            bleManager.log("Found: ${combined.ifEmpty { name }}, $country ($lat, $lon)")
         } catch (e: Exception) {
             bleManager.log("City search error: ${e.message}")
         }
